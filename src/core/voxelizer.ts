@@ -3,8 +3,26 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { clamp, hexToRgb, type RGB } from './color';
 import { downloadBlob, downloadTextFile } from './export';
 
-export type VoxelMode = 'volumetric' | 'inflate' | 'extrude' | 'relief' | 'lathe' | 'dual-view';
+export type VoxelMode = 'multi-view' | 'volumetric' | 'inflate' | 'extrude' | 'relief' | 'lathe';
 export type VoxelShapeStyle = 'chibi-voxel' | 'organic';
+
+export type ViewAngle =
+  | 'front'
+  | 'front-right'
+  | 'right'
+  | 'back-right'
+  | 'back'
+  | 'back-left'
+  | 'left'
+  | 'front-left'
+  | 'top'
+  | 'bottom';
+
+export interface MultiViewInput {
+  source: HTMLImageElement | HTMLCanvasElement;
+  angle: ViewAngle;
+  flipX?: boolean;
+}
 
 export interface PixelCell {
   r: number;
@@ -20,6 +38,12 @@ export interface SampledImage {
   detectedBg: RGB | null;
 }
 
+export interface SampledMultiView {
+  angle: ViewAngle;
+  flipX: boolean;
+  image: SampledImage;
+}
+
 export interface Voxel {
   x: number;
   y: number;
@@ -27,6 +51,7 @@ export interface Voxel {
   r: number;
   g: number;
   b: number;
+  faceMask?: number; // 6-bit mask matching VOXEL_FACES[0..5]
 }
 
 export interface VoxelModel {
@@ -56,6 +81,32 @@ export interface VoxelBuildOptions {
   cleanBack: boolean; // infer hair/clothing on back instead of mirroring eyes/face
   mirrorBack: boolean;
   sideShade: number;
+  hullTolerance: number; // 0..2 px silhouette dilation for multi-view carving
+  hullRounding: number; // 0..1 corner beveling when only orthogonal views exist
+  softConsensus: boolean; // allow N-1 matches when >= 4 views are provided
+}
+
+interface SampleOptions {
+  removeBackground: boolean;
+  bgTolerance: number;
+  customBgColor: RGB | null;
+  globalChromaKey: boolean;
+  useStudioPalette: boolean;
+  studioPalette: string[];
+}
+
+interface CleanedForeground {
+  workRes: number;
+  workRgb: Uint8Array;
+  fgMask: Uint8Array;
+  minFx: number;
+  maxFx: number;
+  minFy: number;
+  maxFy: number;
+  cropW: number;
+  cropH: number;
+  detectedBg: RGB | null;
+  isEmpty: boolean;
 }
 
 function findNearestPaletteColor(r: number, g: number, b: number, paletteRgb: RGB[]): RGB {
@@ -167,24 +218,14 @@ function detectBorderBackgroundColor(
 }
 
 /**
- * Two-stage high-resolution sampling pipeline:
- * 1) Renders onto a high-res working canvas, removes solid background, strips 2-pass color fringe,
- *    and despills saturated chroma bleed from edge pixels BEFORE any downsampling happens.
- * 2) Tightly auto-crops to the foreground bounding box so the entire voxel resolution is used by the subject.
- * 3) Area-downsamples strictly over foreground pixels so zero background color ever bleeds into voxels.
+ * Stage 1: renders source onto a high-res working canvas, detects/removes solid background,
+ * strips 2-pass saturated fringe, despills edge tint, and computes tight foreground bounds.
  */
-export function sampleImageToPixelMatrix(
+function extractCleanedForeground(
   source: HTMLImageElement | HTMLCanvasElement,
   resolution: number,
-  options: {
-    removeBackground: boolean;
-    bgTolerance: number;
-    customBgColor: RGB | null;
-    globalChromaKey: boolean;
-    useStudioPalette: boolean;
-    studioPalette: string[];
-  }
-): SampledImage {
+  options: SampleOptions
+): CleanedForeground {
   const res = clamp(Math.round(resolution), 12, 128);
   const workRes = Math.min(384, Math.max(256, res * 4));
 
@@ -193,7 +234,19 @@ export function sampleImageToPixelMatrix(
   workCanvas.height = workRes;
   const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    return { width: res, height: res, pixels: new Array(res * res).fill(null), detectedBg: null };
+    return {
+      workRes,
+      workRgb: new Uint8Array(0),
+      fgMask: new Uint8Array(0),
+      minFx: 0,
+      maxFx: -1,
+      minFy: 0,
+      maxFy: -1,
+      cropW: 0,
+      cropH: 0,
+      detectedBg: null,
+      isEmpty: true,
+    };
   }
 
   const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
@@ -398,7 +451,6 @@ export function sampleImageToPixelMatrix(
     }
   }
 
-  // Tight auto-crop to foreground bounds so the subject fills the entire voxel resolution
   let minFx = workRes;
   let maxFx = -1;
   let minFy = workRes;
@@ -416,20 +468,68 @@ export function sampleImageToPixelMatrix(
     }
   }
 
-  const raw: (PixelCell | null)[] = new Array(res * res).fill(null);
   if (maxFx < minFx || maxFy < minFy) {
-    return { width: res, height: res, pixels: raw, detectedBg };
+    return {
+      workRes,
+      workRgb,
+      fgMask,
+      minFx: 0,
+      maxFx: -1,
+      minFy: 0,
+      maxFy: -1,
+      cropW: 0,
+      cropH: 0,
+      detectedBg,
+      isEmpty: true,
+    };
   }
 
-  const cropW = maxFx - minFx + 1;
-  const cropH = maxFy - minFy + 1;
-  const fitScale = res / Math.max(cropW, cropH);
-  const drawW = Math.max(1, Math.min(res, Math.round(cropW * fitScale)));
-  const drawH = Math.max(1, Math.min(res, Math.round(cropH * fitScale)));
-  const dstOffX = Math.floor((res - drawW) / 2);
-  const dstOffY = Math.floor((res - drawH) / 2);
+  return {
+    workRes,
+    workRgb,
+    fgMask,
+    minFx,
+    maxFx,
+    minFy,
+    maxFy,
+    cropW: maxFx - minFx + 1,
+    cropH: maxFy - minFy + 1,
+    detectedBg,
+    isEmpty: false,
+  };
+}
 
-  // Pure-foreground area downsampling (background pixels are strictly excluded from RGB averages)
+/**
+ * Stage 2: pure-foreground area downsampling into an exact dstW x dstH matrix
+ * (optionally centered inside a larger canvasW x canvasH frame for single-view mode).
+ */
+function downsampleCroppedForeground(
+  fg: CleanedForeground,
+  dstW: number,
+  dstH: number,
+  options: {
+    flipX?: boolean;
+    useStudioPalette: boolean;
+    studioPalette: string[];
+    canvasW?: number;
+    canvasH?: number;
+  }
+): SampledImage {
+  const outW = Math.max(1, options.canvasW ?? dstW);
+  const outH = Math.max(1, options.canvasH ?? dstH);
+  const raw: (PixelCell | null)[] = new Array(outW * outH).fill(null);
+
+  if (fg.isEmpty) {
+    return { width: outW, height: outH, pixels: raw, detectedBg: fg.detectedBg };
+  }
+
+  const drawW = Math.max(1, Math.min(outW, Math.round(dstW)));
+  const drawH = Math.max(1, Math.min(outH, Math.round(dstH)));
+  const dstOffX = Math.floor((outW - drawW) / 2);
+  const dstOffY = Math.floor((outH - drawH) / 2);
+
+  const { workRes, workRgb, fgMask, minFx, maxFx, minFy, maxFy, cropW, cropH } = fg;
+
   for (let vy = 0; vy < drawH; vy++) {
     const sy0 = clamp(minFy + Math.floor((vy * cropH) / drawH), minFy, maxFy);
     const sy1 = clamp(minFy + Math.max(sy0 - minFy, Math.ceil(((vy + 1) * cropH) / drawH) - 1), sy0, maxFy);
@@ -459,7 +559,8 @@ export function sampleImageToPixelMatrix(
       }
 
       if (totalCount > 0 && fgCount / totalCount >= 0.42) {
-        raw[(dstOffY + vy) * res + (dstOffX + vx)] = {
+        const outX = options.flipX ? dstOffX + (drawW - 1 - vx) : dstOffX + vx;
+        raw[(dstOffY + vy) * outW + outX] = {
           r: Math.round(sumR / fgCount),
           g: Math.round(sumG / fgCount),
           b: Math.round(sumB / fgCount),
@@ -469,7 +570,6 @@ export function sampleImageToPixelMatrix(
     }
   }
 
-  // Optional studio palette quantization
   if (options.useStudioPalette && options.studioPalette.length > 0) {
     const paletteRgb = options.studioPalette.map(hexToRgb);
     for (let i = 0; i < raw.length; i++) {
@@ -481,7 +581,198 @@ export function sampleImageToPixelMatrix(
     }
   }
 
-  return { width: res, height: res, pixels: raw, detectedBg };
+  return { width: outW, height: outH, pixels: raw, detectedBg: fg.detectedBg };
+}
+
+/**
+ * Single-view high-resolution sampling pipeline (preserves square canvas centering).
+ */
+export function sampleImageToPixelMatrix(
+  source: HTMLImageElement | HTMLCanvasElement,
+  resolution: number,
+  options: SampleOptions & { flipX?: boolean }
+): SampledImage {
+  const res = clamp(Math.round(resolution), 12, 128);
+  const fg = extractCleanedForeground(source, res, options);
+  if (fg.isEmpty) {
+    return { width: res, height: res, pixels: new Array(res * res).fill(null), detectedBg: fg.detectedBg };
+  }
+  const fitScale = res / Math.max(fg.cropW, fg.cropH);
+  const drawW = Math.max(1, Math.min(res, Math.round(fg.cropW * fitScale)));
+  const drawH = Math.max(1, Math.min(res, Math.round(fg.cropH * fitScale)));
+
+  return downsampleCroppedForeground(fg, drawW, drawH, {
+    flipX: options.flipX,
+    useStudioPalette: options.useStudioPalette,
+    studioPalette: options.studioPalette,
+    canvasW: res,
+    canvasH: res,
+  });
+}
+
+function getViewYaw(angle: ViewAngle): number | null {
+  switch (angle) {
+    case 'front':
+      return 0;
+    case 'front-right':
+      return Math.PI / 4;
+    case 'right':
+      return Math.PI / 2;
+    case 'back-right':
+      return (3 * Math.PI) / 4;
+    case 'back':
+      return Math.PI;
+    case 'back-left':
+      return (5 * Math.PI) / 4;
+    case 'left':
+      return (3 * Math.PI) / 2;
+    case 'front-left':
+      return (7 * Math.PI) / 4;
+    case 'top':
+    case 'bottom':
+      return null;
+  }
+}
+
+interface CameraBasis {
+  kind: 'horizontal' | 'top' | 'bottom';
+  camDir: [number, number, number];
+  uAxis: [number, number, number];
+}
+
+function getViewCameraBasis(angle: ViewAngle): CameraBasis {
+  if (angle === 'top') {
+    return { kind: 'top', camDir: [0, 1, 0], uAxis: [1, 0, 0] };
+  }
+  if (angle === 'bottom') {
+    return { kind: 'bottom', camDir: [0, -1, 0], uAxis: [1, 0, 0] };
+  }
+  const yaw = getViewYaw(angle) ?? 0;
+  const rawS = Math.sin(yaw);
+  const rawC = Math.cos(yaw);
+  const s = Math.abs(rawS) < 1e-10 ? 0 : Math.abs(Math.abs(rawS) - 1) < 1e-10 ? Math.sign(rawS) : rawS;
+  const c = Math.abs(rawC) < 1e-10 ? 0 : Math.abs(Math.abs(rawC) - 1) < 1e-10 ? Math.sign(rawC) : rawC;
+  return {
+    kind: 'horizontal',
+    camDir: [s, 0, c],
+    uAxis: [c, 0, -s],
+  };
+}
+
+/**
+ * Aligns multiple reference views onto a shared 3D height and estimates bounding X/Z spans.
+ */
+export function sampleMultiViewSet(
+  views: MultiViewInput[],
+  resolution: number,
+  options: SampleOptions
+): {
+  sampledViews: SampledMultiView[];
+  sharedHeight: number;
+  estWidthX: number;
+  estDepthZ: number;
+} {
+  const res = clamp(Math.round(resolution), 12, 128);
+  if (views.length === 0) {
+    return { sampledViews: [], sharedHeight: 0, estWidthX: 0, estDepthZ: 0 };
+  }
+
+  const extracted = views.map((v) => ({
+    input: v,
+    fg: extractCleanedForeground(v.source, res, options),
+  }));
+
+  const horizontal = extracted.filter(
+    (e) => e.input.angle !== 'top' && e.input.angle !== 'bottom' && !e.fg.isEmpty
+  );
+
+  let maxAspect = 1;
+  for (const h of horizontal) {
+    const aspect = h.fg.cropW / Math.max(1, h.fg.cropH);
+    if (aspect > maxAspect) maxAspect = aspect;
+  }
+
+  const sharedHeight = horizontal.length > 0 ? Math.max(8, Math.round(res / maxAspect)) : res;
+
+  const horizontalSampled = new Map<number, SampledImage>();
+  let frontCandidates: number[] = [];
+  let sideCandidates: number[] = [];
+  let diagCandidates: number[] = [];
+  let allHorizWidths: number[] = [];
+
+  for (let i = 0; i < extracted.length; i++) {
+    const item = extracted[i];
+    if (item.input.angle === 'top' || item.input.angle === 'bottom') continue;
+    const aspect = item.fg.isEmpty ? 1 : item.fg.cropW / Math.max(1, item.fg.cropH);
+    const drawW = clamp(Math.round(aspect * sharedHeight), 1, res);
+    const img = downsampleCroppedForeground(item.fg, drawW, sharedHeight, {
+      flipX: item.input.flipX,
+      useStudioPalette: options.useStudioPalette,
+      studioPalette: options.studioPalette,
+    });
+    horizontalSampled.set(i, img);
+
+    if (!item.fg.isEmpty) {
+      allHorizWidths.push(drawW);
+      const yaw = getViewYaw(item.input.angle) ?? 0;
+      const absCos = Math.abs(Math.cos(yaw));
+      const absSin = Math.abs(Math.sin(yaw));
+      if (absCos >= 0.7) frontCandidates.push(drawW);
+      if (absSin >= 0.7) sideCandidates.push(drawW);
+      if (absCos < 0.7 && absSin < 0.7) diagCandidates.push(drawW);
+    }
+  }
+
+  const avg = (arr: number[]) =>
+    arr.length > 0 ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+
+  let estWidthX =
+    frontCandidates.length > 0
+      ? Math.max(...frontCandidates)
+      : allHorizWidths.length > 0
+        ? Math.max(...allHorizWidths)
+        : res;
+
+  const vertical = extracted.filter(
+    (e) => (e.input.angle === 'top' || e.input.angle === 'bottom') && !e.fg.isEmpty
+  );
+
+  let estDepthZ = estWidthX;
+  if (sideCandidates.length > 0) {
+    estDepthZ = Math.max(...sideCandidates);
+  } else if (diagCandidates.length > 0) {
+    estDepthZ = clamp(Math.round(avg(diagCandidates) * 1.12), 4, res);
+  } else if (vertical.length > 0) {
+    const vFg = vertical[0].fg;
+    const zRatio = vFg.cropH / Math.max(1, vFg.cropW);
+    estDepthZ = clamp(Math.round(estWidthX * zRatio), 4, res);
+  }
+
+  estWidthX = clamp(estWidthX, 4, res);
+  estDepthZ = clamp(estDepthZ, 4, res);
+
+  const sampledViews: SampledMultiView[] = extracted.map((item, i) => {
+    const horizImg = horizontalSampled.get(i);
+    if (horizImg) {
+      return {
+        angle: item.input.angle,
+        flipX: Boolean(item.input.flipX),
+        image: horizImg,
+      };
+    }
+    const vertImg = downsampleCroppedForeground(item.fg, estWidthX, estDepthZ, {
+      flipX: item.input.flipX,
+      useStudioPalette: options.useStudioPalette,
+      studioPalette: options.studioPalette,
+    });
+    return {
+      angle: item.input.angle,
+      flipX: Boolean(item.input.flipX),
+      image: vertImg,
+    };
+  });
+
+  return { sampledViews, sharedHeight, estWidthX, estDepthZ };
 }
 
 /**
@@ -631,10 +922,6 @@ function shadeColor(cell: RGB, factor: number): RGB {
   };
 }
 
-/**
- * Estimates a clean back-side color for a horizontal segment while stepping inward from edges
- * and rejecting any color close to the detected background color.
- */
 function inferSegmentBackColor(
   pixels: (PixelCell | null)[],
   width: number,
@@ -756,21 +1043,16 @@ class DenseVoxelVolume {
           if (gz < minGz) minGz = gz;
           if (gz > maxGz) maxGz = gz;
 
-          const exposed =
-            gx === 0 ||
-            gx === gridX - 1 ||
-            gy === 0 ||
-            gy === gridY - 1 ||
-            gz === 0 ||
-            gz === gridZ - 1 ||
-            data[idx - 1] === 0 ||
-            data[idx + 1] === 0 ||
-            data[idx - gridX] === 0 ||
-            data[idx + gridX] === 0 ||
-            data[idx - strideY] === 0 ||
-            data[idx + strideY] === 0;
+          // Bits match VOXEL_FACES order: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+          let faceMask = 0;
+          if (gx === gridX - 1 || data[idx + 1] === 0) faceMask |= 1;
+          if (gx === 0 || data[idx - 1] === 0) faceMask |= 2;
+          if (gy === gridY - 1 || data[idx + strideY] === 0) faceMask |= 4;
+          if (gy === 0 || data[idx - strideY] === 0) faceMask |= 8;
+          if (gz === gridZ - 1 || data[idx + gridX] === 0) faceMask |= 16;
+          if (gz === 0 || data[idx - gridX] === 0) faceMask |= 32;
 
-          if (exposed) {
+          if (faceMask !== 0) {
             rawSurface.push({
               x: gx + ox,
               y: gy + oy,
@@ -778,6 +1060,7 @@ class DenseVoxelVolume {
               r: (packed >>> 16) & 255,
               g: (packed >>> 8) & 255,
               b: packed & 255,
+              faceMask,
             });
           }
         }
@@ -826,31 +1109,32 @@ class DenseVoxelVolume {
   }
 }
 
+function emptyVoxelModel(): VoxelModel {
+  return {
+    voxels: [],
+    totalVoxelCount: 0,
+    sizeX: 0,
+    sizeY: 0,
+    sizeZ: 0,
+    minX: 0,
+    minY: 0,
+    minZ: 0,
+  };
+}
+
 /**
- * Generates a high-resolution 3D VoxelModel using a flat Uint32Array volume and single-pass surface extraction.
+ * Generates a high-resolution 3D VoxelModel from a single primary view (and optional back view).
  */
 export function buildVoxelsFromReference(
   front: SampledImage,
-  side: SampledImage | null,
   back: SampledImage | null,
   options: VoxelBuildOptions
 ): VoxelModel {
   const { width, height, pixels, detectedBg } = front;
-  if (width === 0 || height === 0) {
-    return {
-      voxels: [],
-      totalVoxelCount: 0,
-      sizeX: 0,
-      sizeY: 0,
-      sizeZ: 0,
-      minX: 0,
-      minY: 0,
-      minZ: 0,
-    };
-  }
+  if (width === 0 || height === 0) return emptyVoxelModel();
 
   const maxDepth = clamp(Math.round(options.depth), 1, 32);
-  const effectiveMode: VoxelMode = options.mode === 'dual-view' && !side ? 'volumetric' : options.mode;
+  const effectiveMode: VoxelMode = options.mode === 'multi-view' ? 'volumetric' : options.mode;
 
   if (effectiveMode === 'volumetric') {
     const distMap = computeInnerDistanceMap(front);
@@ -905,7 +1189,6 @@ export function buildVoxelsFromReference(
       }
     }
 
-    // Vertical smoothing on depth profile (weighted 0.5 / 0.25 / 0.25)
     const smoothHalfZ = new Float32Array(rawHalfZ);
     for (let y = 1; y < height - 1; y++) {
       for (let x = 0; x < width; x++) {
@@ -917,7 +1200,6 @@ export function buildVoxelsFromReference(
       }
     }
 
-    // Vertical back-color smoothing across matching segment widths (eliminates horizontal back stripes)
     const smoothBackR = new Uint8Array(backR);
     const smoothBackG = new Uint8Array(backG);
     const smoothBackB = new Uint8Array(backB);
@@ -997,27 +1279,6 @@ export function buildVoxelsFromReference(
       }
     }
 
-    return vol.extractSurfaceModel();
-  }
-
-  if (effectiveMode === 'dual-view' && side) {
-    const vol = new DenseVoxelVolume(0, width - 1, 0, height - 1, 0, side.width - 1);
-    for (let y = 0; y < height; y++) {
-      const vy = height - 1 - y;
-      const sy = clamp(Math.round((y / Math.max(1, height - 1)) * (side.height - 1)), 0, side.height - 1);
-      for (let x = 0; x < width; x++) {
-        const fCell = pixels[y * width + x];
-        if (!fCell) continue;
-        for (let z = 0; z < side.width; z++) {
-          const sCell = side.pixels[sy * side.width + z];
-          if (!sCell) continue;
-          const distFront = Math.abs(z - side.width / 2) / Math.max(1, side.width / 2);
-          const distSide = Math.abs(x - width / 2) / Math.max(1, width / 2);
-          const col = distFront >= distSide ? fCell : sCell;
-          vol.set(x, vy, z, col.r, col.g, col.b);
-        }
-      }
-    }
     return vol.extractSurfaceModel();
   }
 
@@ -1140,7 +1401,6 @@ export function buildVoxelsFromReference(
       }
     }
   } else {
-    // Classic flat extrude
     const zStart = -Math.floor((maxDepth - 1) / 2);
     const zEnd = zStart + maxDepth - 1;
     for (let y = 0; y < height; y++) {
@@ -1159,6 +1419,466 @@ export function buildVoxelsFromReference(
   }
 
   return vol.extractSurfaceModel();
+}
+
+function buildDilatedMask(img: SampledImage, radius: number): Uint8Array {
+  const { width, height, pixels } = img;
+  const mask = new Uint8Array(width * height);
+  const r = clamp(Math.round(radius), 0, 2);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!pixels[y * width + x]) continue;
+      if (r === 0) {
+        mask[y * width + x] = 1;
+      } else {
+        const y0 = Math.max(0, y - r);
+        const y1 = Math.min(height - 1, y + r);
+        const x0 = Math.max(0, x - r);
+        const x1 = Math.min(width - 1, x + r);
+        for (let ny = y0; ny <= y1; ny++) {
+          const rowOff = ny * width;
+          for (let nx = x0; nx <= x1; nx++) {
+            mask[rowOff + nx] = 1;
+          }
+        }
+      }
+    }
+  }
+  return mask;
+}
+
+/**
+ * True Multi-Angle 3D Voxel Reconstruction:
+ * 1) Visual Hull Space Carving across all views (with optional N-1 soft consensus & corner beveling).
+ * 2) Single-pass surface extraction with exact 6-bit faceMask and 3x3x3 outward surface normals.
+ * 3) Orthographic Z-buffer visibility & normal-dot-camera coloring from the best photo angle.
+ */
+export function buildVoxelsFromMultiView(
+  sampledViews: SampledMultiView[],
+  dims: { sharedHeight: number; estWidthX: number; estDepthZ: number },
+  options: VoxelBuildOptions
+): VoxelModel {
+  if (sampledViews.length === 0) return emptyVoxelModel();
+
+  const hasDepthConstraint = sampledViews.some((v) => {
+    const yaw = getViewYaw(v.angle);
+    if (yaw === null) return true; // top or bottom
+    return Math.abs(Math.sin(yaw)) >= 0.35;
+  });
+
+  if (sampledViews.length === 1 || !hasDepthConstraint) {
+    const frontView = sampledViews.find((v) => v.angle === 'front') ?? sampledViews[0];
+    const backView = sampledViews.find((v) => v.angle === 'back' && v !== frontView) ?? null;
+    return buildVoxelsFromReference(frontView.image, backView?.image ?? null, {
+      ...options,
+      mode: options.mode === 'multi-view' ? 'volumetric' : options.mode,
+    });
+  }
+
+  const sizeX = Math.max(4, Math.round(dims.estWidthX));
+  const sizeY = Math.max(4, Math.round(dims.sharedHeight));
+  const sizeZ = Math.max(4, Math.round(dims.estDepthZ));
+  const minVX = -Math.floor((sizeX - 1) / 2);
+  const minVZ = -Math.floor((sizeZ - 1) / 2);
+  const strideY = sizeX * sizeZ;
+
+  // Put front view first for fastest early silhouette rejection
+  const ordered = [...sampledViews].sort((a, b) => {
+    if (a.angle === 'front') return -1;
+    if (b.angle === 'front') return 1;
+    return 0;
+  });
+
+  const preparedViews = ordered.map((v) => {
+    const basis = getViewCameraBasis(v.angle);
+    return {
+      angle: v.angle,
+      image: v.image,
+      w: v.image.width,
+      h: v.image.height,
+      halfW: (v.image.width - 1) / 2,
+      halfH: (v.image.height - 1) / 2,
+      basis,
+      silMask: buildDilatedMask(v.image, options.hullTolerance),
+    };
+  });
+
+  const viewCount = preparedViews.length;
+  const requiredVotes = viewCount >= 4 && options.softConsensus ? viewCount - 1 : viewCount;
+  const maxMisses = viewCount - requiredVotes;
+
+  const occ = new Uint8Array(sizeX * sizeY * sizeZ);
+
+  // 1) Space Carving Pass
+  for (let gy = 0; gy < sizeY; gy++) {
+    const vy = gy;
+    const pyHoriz = sizeY - 1 - vy;
+    const yOff = gy * strideY;
+
+    for (let gz = 0; gz < sizeZ; gz++) {
+      const vz = gz + minVZ;
+      const zOff = yOff + gz * sizeX;
+
+      for (let gx = 0; gx < sizeX; gx++) {
+        const vx = gx + minVX;
+        let misses = 0;
+        let solid = true;
+
+        for (let k = 0; k < viewCount; k++) {
+          const pv = preparedViews[k];
+          let px = 0;
+          let py = 0;
+
+          if (pv.basis.kind === 'horizontal') {
+            const u = vx * pv.basis.uAxis[0] + vz * pv.basis.uAxis[2];
+            px = Math.round(u + pv.halfW);
+            py = pyHoriz;
+          } else if (pv.basis.kind === 'top') {
+            px = Math.round(vx + pv.halfW);
+            py = Math.round(vz + pv.halfH);
+          } else {
+            px = Math.round(vx + pv.halfW);
+            py = Math.round(-vz + pv.halfH);
+          }
+
+          const hit =
+            px >= 0 && px < pv.w && py >= 0 && py < pv.h && pv.silMask[py * pv.w + px] === 1;
+
+          if (!hit) {
+            misses++;
+            if (misses > maxMisses) {
+              solid = false;
+              break;
+            }
+          }
+        }
+
+        if (solid) {
+          occ[zOff + gx] = 1;
+        }
+      }
+    }
+  }
+
+  // Optional corner beveling when no diagonal views exist
+  const hasDiagonalView = preparedViews.some((pv) => {
+    const yaw = getViewYaw(pv.angle);
+    if (yaw === null) return false;
+    const absCos = Math.abs(Math.cos(yaw));
+    const absSin = Math.abs(Math.sin(yaw));
+    return absCos < 0.7 && absSin < 0.7;
+  });
+
+  const rounding = clamp(options.hullRounding, 0, 1);
+  if (rounding > 0.01 && !hasDiagonalView) {
+    const threshold = 2.0 - rounding;
+    const xCenterArr = new Float32Array(sizeX * sizeZ);
+    const xHalfArr = new Float32Array(sizeX * sizeZ);
+    const zCenterArr = new Float32Array(sizeX * sizeZ);
+    const zHalfArr = new Float32Array(sizeX * sizeZ);
+    const toClear: number[] = [];
+
+    for (let gy = 0; gy < sizeY; gy++) {
+      const yOff = gy * strideY;
+      xHalfArr.fill(0);
+      zHalfArr.fill(0);
+
+      // Compute connected X-runs per Z row
+      for (let gz = 0; gz < sizeZ; gz++) {
+        const rowOff = gz * sizeX;
+        let gx = 0;
+        while (gx < sizeX) {
+          if (occ[yOff + rowOff + gx] === 0) {
+            gx++;
+            continue;
+          }
+          const x0 = gx;
+          while (gx < sizeX && occ[yOff + rowOff + gx] === 1) gx++;
+          const x1 = gx - 1;
+          const cx = (x0 + x1) / 2;
+          const half = Math.max(0.5, (x1 - x0 + 1) / 2);
+          for (let rx = x0; rx <= x1; rx++) {
+            xCenterArr[rowOff + rx] = cx;
+            xHalfArr[rowOff + rx] = half;
+          }
+        }
+      }
+
+      // Compute connected Z-runs per X column
+      for (let gx = 0; gx < sizeX; gx++) {
+        let gz = 0;
+        while (gz < sizeZ) {
+          if (occ[yOff + gz * sizeX + gx] === 0) {
+            gz++;
+            continue;
+          }
+          const z0 = gz;
+          while (gz < sizeZ && occ[yOff + gz * sizeX + gx] === 1) gz++;
+          const z1 = gz - 1;
+          const cz = (z0 + z1) / 2;
+          const half = Math.max(0.5, (z1 - z0 + 1) / 2);
+          for (let rz = z0; rz <= z1; rz++) {
+            zCenterArr[rz * sizeX + gx] = cz;
+            zHalfArr[rz * sizeX + gx] = half;
+          }
+        }
+      }
+
+      for (let gz = 0; gz < sizeZ; gz++) {
+        const rowOff = gz * sizeX;
+        for (let gx = 0; gx < sizeX; gx++) {
+          const idx = yOff + rowOff + gx;
+          if (occ[idx] === 0) continue;
+          const xh = xHalfArr[rowOff + gx];
+          const zh = zHalfArr[rowOff + gx];
+          // Preserve very thin details (swords, handles, antennas)
+          if (xh < 2 || zh < 2) continue;
+          const nx = (gx - xCenterArr[rowOff + gx]) / xh;
+          const nz = (gz - zCenterArr[rowOff + gx]) / zh;
+          if (nx * nx + nz * nz > threshold) {
+            toClear.push(idx);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < toClear.length; i++) {
+      occ[toClear[i]] = 0;
+    }
+  }
+
+  // 2) Surface Extraction + 3x3x3 Outward Normals
+  interface SurfaceRec {
+    gx: number;
+    gy: number;
+    gz: number;
+    vx: number;
+    vy: number;
+    vz: number;
+    nx: number;
+    ny: number;
+    nz: number;
+    faceMask: number;
+  }
+
+  const surface: SurfaceRec[] = [];
+  let totalVoxelCount = 0;
+  let minGx = sizeX;
+  let maxGx = -1;
+  let minGy = sizeY;
+  let maxGy = -1;
+  let minGz = sizeZ;
+  let maxGz = -1;
+
+  for (let gy = 0; gy < sizeY; gy++) {
+    const yOff = gy * strideY;
+    for (let gz = 0; gz < sizeZ; gz++) {
+      const zOff = yOff + gz * sizeX;
+      for (let gx = 0; gx < sizeX; gx++) {
+        const idx = zOff + gx;
+        if (occ[idx] === 0) continue;
+
+        totalVoxelCount++;
+        if (gx < minGx) minGx = gx;
+        if (gx > maxGx) maxGx = gx;
+        if (gy < minGy) minGy = gy;
+        if (gy > maxGy) maxGy = gy;
+        if (gz < minGz) minGz = gz;
+        if (gz > maxGz) maxGz = gz;
+
+        let faceMask = 0;
+        if (gx === sizeX - 1 || occ[idx + 1] === 0) faceMask |= 1;
+        if (gx === 0 || occ[idx - 1] === 0) faceMask |= 2;
+        if (gy === sizeY - 1 || occ[idx + strideY] === 0) faceMask |= 4;
+        if (gy === 0 || occ[idx - strideY] === 0) faceMask |= 8;
+        if (gz === sizeZ - 1 || occ[idx + sizeX] === 0) faceMask |= 16;
+        if (gz === 0 || occ[idx - sizeX] === 0) faceMask |= 32;
+
+        if (faceMask === 0) continue;
+
+        // 3x3x3 neighborhood outward normal estimate
+        let nx = 0;
+        let ny = 0;
+        let nz = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ngy = gy + dy;
+          if (ngy < 0 || ngy >= sizeY) continue;
+          const nyOff = ngy * strideY;
+          for (let dz = -1; dz <= 1; dz++) {
+            const ngz = gz + dz;
+            if (ngz < 0 || ngz >= sizeZ) continue;
+            const nzOff = nyOff + ngz * sizeX;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              const ngx = gx + dx;
+              if (ngx < 0 || ngx >= sizeX) continue;
+              if (occ[nzOff + ngx] === 1) {
+                nx -= dx;
+                ny -= dy;
+                nz -= dz;
+              }
+            }
+          }
+        }
+
+        let len = Math.hypot(nx, ny, nz);
+        if (len < 1e-4) {
+          nx = ((faceMask & 1) ? 1 : 0) - ((faceMask & 2) ? 1 : 0);
+          ny = ((faceMask & 4) ? 1 : 0) - ((faceMask & 8) ? 1 : 0);
+          nz = ((faceMask & 16) ? 1 : 0) - ((faceMask & 32) ? 1 : 0);
+          len = Math.hypot(nx, ny, nz) || 1;
+        }
+
+        surface.push({
+          gx,
+          gy,
+          gz,
+          vx: gx + minVX,
+          vy: gy,
+          vz: gz + minVZ,
+          nx: nx / len,
+          ny: ny / len,
+          nz: nz / len,
+          faceMask,
+        });
+      }
+    }
+  }
+
+  if (totalVoxelCount === 0 || surface.length === 0) return emptyVoxelModel();
+
+  // 3) Orthographic Z-Buffer per View
+  const zBuffers = preparedViews.map((pv) => {
+    const zb = new Float32Array(pv.w * pv.h);
+    zb.fill(-Infinity);
+    return zb;
+  });
+
+  for (let i = 0; i < surface.length; i++) {
+    const s = surface[i];
+    const pyHoriz = sizeY - 1 - s.vy;
+
+    for (let k = 0; k < viewCount; k++) {
+      const pv = preparedViews[k];
+      let px = 0;
+      let py = 0;
+      if (pv.basis.kind === 'horizontal') {
+        px = Math.round(s.vx * pv.basis.uAxis[0] + s.vz * pv.basis.uAxis[2] + pv.halfW);
+        py = pyHoriz;
+      } else if (pv.basis.kind === 'top') {
+        px = Math.round(s.vx + pv.halfW);
+        py = Math.round(s.vz + pv.halfH);
+      } else {
+        px = Math.round(s.vx + pv.halfW);
+        py = Math.round(-s.vz + pv.halfH);
+      }
+
+      if (px >= 0 && px < pv.w && py >= 0 && py < pv.h) {
+        const depth =
+          s.vx * pv.basis.camDir[0] + s.vy * pv.basis.camDir[1] + s.vz * pv.basis.camDir[2];
+        const zIdx = py * pv.w + px;
+        if (depth > zBuffers[k][zIdx]) {
+          zBuffers[k][zIdx] = depth;
+        }
+      }
+    }
+  }
+
+  // 4) Photo-Consistent Surface Coloring
+  const fallbackSearchRadius = Math.max(2, Math.round(options.hullTolerance) + 1);
+  const sampleNearestColor = (img: SampledImage, px: number, py: number): PixelCell | null => {
+    if (px >= 0 && px < img.width && py >= 0 && py < img.height) {
+      const direct = img.pixels[py * img.width + px];
+      if (direct) return direct;
+    }
+    let best: PixelCell | null = null;
+    let bestDistSq = Infinity;
+    const y0 = Math.max(0, py - fallbackSearchRadius);
+    const y1 = Math.min(img.height - 1, py + fallbackSearchRadius);
+    const x0 = Math.max(0, px - fallbackSearchRadius);
+    const x1 = Math.min(img.width - 1, px + fallbackSearchRadius);
+
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const c = img.pixels[y * img.width + x];
+        if (!c) continue;
+        const dSq = (x - px) * (x - px) + (y - py) * (y - py);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          best = c;
+        }
+      }
+    }
+    return best;
+  };
+
+  const shiftX = Math.round((minGx + maxGx) / 2) + minVX;
+  const shiftZ = Math.round((minGz + maxGz) / 2) + minVZ;
+
+  const voxels: Voxel[] = new Array(surface.length);
+  for (let i = 0; i < surface.length; i++) {
+    const s = surface[i];
+    const pyHoriz = sizeY - 1 - s.vy;
+
+    let bestScore = -Infinity;
+    let bestColor: RGB | null = null;
+
+    for (let k = 0; k < viewCount; k++) {
+      const pv = preparedViews[k];
+      let px = 0;
+      let py = 0;
+      if (pv.basis.kind === 'horizontal') {
+        px = Math.round(s.vx * pv.basis.uAxis[0] + s.vz * pv.basis.uAxis[2] + pv.halfW);
+        py = pyHoriz;
+      } else if (pv.basis.kind === 'top') {
+        px = Math.round(s.vx + pv.halfW);
+        py = Math.round(s.vz + pv.halfH);
+      } else {
+        px = Math.round(s.vx + pv.halfW);
+        py = Math.round(-s.vz + pv.halfH);
+      }
+
+      const color = sampleNearestColor(pv.image, px, py);
+      if (!color) continue;
+
+      const dot =
+        s.nx * pv.basis.camDir[0] + s.ny * pv.basis.camDir[1] + s.nz * pv.basis.camDir[2];
+      const depth =
+        s.vx * pv.basis.camDir[0] + s.vy * pv.basis.camDir[1] + s.vz * pv.basis.camDir[2];
+      const zFront =
+        px >= 0 && px < pv.w && py >= 0 && py < pv.h ? zBuffers[k][py * pv.w + px] : -Infinity;
+      const visible = depth >= zFront - 2.2;
+
+      const score = visible && dot > 0.05 ? 10 + dot : dot > 0 ? dot : -1 + dot;
+      if (score > bestScore) {
+        bestScore = score;
+        bestColor = color;
+      }
+    }
+
+    const col = bestColor ?? { r: 160, g: 160, b: 170 };
+    voxels[i] = {
+      x: s.vx - shiftX,
+      y: s.vy - minGy,
+      z: s.vz - shiftZ,
+      r: col.r,
+      g: col.g,
+      b: col.b,
+      faceMask: s.faceMask,
+    };
+  }
+
+  return {
+    voxels,
+    totalVoxelCount,
+    sizeX: maxGx - minGx + 1,
+    sizeY: maxGy - minGy + 1,
+    sizeZ: maxGz - minGz + 1,
+    minX: minGx + minVX - shiftX,
+    minY: 0,
+    minZ: minGz + minVZ - shiftZ,
+  };
 }
 
 interface FaceDef {
@@ -1224,8 +1944,8 @@ const VOXEL_FACES: FaceDef[] = [
 ];
 
 /**
- * Builds an optimized Three.js BufferGeometry with O(1) Uint8Array occupancy culling
- * and explicit Uint32Array index buffer support when vertices exceed 65,535.
+ * Builds an optimized Three.js BufferGeometry using exact precomputed faceMask
+ * (zero interior back-faces, zero occupancy array allocation) and Uint32Array indices > 65,535 vertices.
  */
 export function buildVoxelGeometry(
   model: VoxelModel,
@@ -1236,12 +1956,15 @@ export function buildVoxelGeometry(
     return { geometry: new THREE.BufferGeometry(), triangleCount: 0 };
   }
 
-  const { sizeX, sizeY, sizeZ, minX, minY, minZ } = model;
-  const cullHidden = voxelScale >= 0.995 && sizeX > 0 && sizeY > 0 && sizeZ > 0;
-  const planeXZ = sizeX * sizeZ;
-  const occupied = cullHidden ? new Uint8Array(sizeX * sizeY * sizeZ) : null;
+  const cullHidden = voxelScale >= 0.995;
+  const hasFaceMask = cullHidden && voxels[0].faceMask !== undefined;
 
-  if (occupied) {
+  // Legacy occupancy fallback if faceMask wasn't precomputed
+  let occupied: Uint8Array | null = null;
+  const { sizeX, sizeY, sizeZ, minX, minY, minZ } = model;
+  const planeXZ = sizeX * sizeZ;
+  if (cullHidden && !hasFaceMask && sizeX > 0 && sizeY > 0 && sizeZ > 0) {
+    occupied = new Uint8Array(sizeX * sizeY * sizeZ);
     for (let i = 0; i < voxels.length; i++) {
       const v = voxels[i];
       const gx = v.x - minX;
@@ -1262,16 +1985,20 @@ export function buildVoxelGeometry(
     return occupied[gy * planeXZ + gz * sizeX + gx] === 1;
   };
 
-  // Pass 1: count exposed faces so we can allocate exact typed buffers (zero GC churn)
   let faceCount = 0;
-  if (occupied) {
+  if (hasFaceMask) {
+    for (let i = 0; i < voxels.length; i++) {
+      const m = voxels[i].faceMask ?? 63;
+      for (let f = 0; f < 6; f++) {
+        if ((m & (1 << f)) !== 0) faceCount++;
+      }
+    }
+  } else if (occupied) {
     for (let i = 0; i < voxels.length; i++) {
       const v = voxels[i];
       for (let f = 0; f < 6; f++) {
         const dir = VOXEL_FACES[f].dir;
-        if (!isOccupied(v.x + dir[0], v.y + dir[1], v.z + dir[2])) {
-          faceCount++;
-        }
+        if (!isOccupied(v.x + dir[0], v.y + dir[1], v.z + dir[2])) faceCount++;
       }
     }
   } else {
@@ -1292,18 +2019,24 @@ export function buildVoxelGeometry(
 
   for (let i = 0; i < voxels.length; i++) {
     const v = voxels[i];
+    const mask = v.faceMask ?? 63;
     tmpColor.setRGB(v.r / 255, v.g / 255, v.b / 255, THREE.SRGBColorSpace);
     const cr = tmpColor.r;
     const cg = tmpColor.g;
     const cb = tmpColor.b;
 
     for (let f = 0; f < 6; f++) {
+      if (hasFaceMask) {
+        if ((mask & (1 << f)) === 0) continue;
+      } else if (occupied) {
+        const dir = VOXEL_FACES[f].dir;
+        if (isOccupied(v.x + dir[0], v.y + dir[1], v.z + dir[2])) continue;
+      }
+
       const face = VOXEL_FACES[f];
       const dx = face.dir[0];
       const dy = face.dir[1];
       const dz = face.dir[2];
-
-      if (occupied && isOccupied(v.x + dx, v.y + dy, v.z + dz)) continue;
 
       const baseVert = vCursor;
       for (let c = 0; c < 4; c++) {
@@ -1641,4 +2374,153 @@ export function createDemoReferenceCanvas(preset: DemoPresetId): HTMLCanvasEleme
     }
   }
   return canvas;
+}
+
+/**
+ * Generates 4 geometrically consistent 20x20 views of a voxel adventurer:
+ * - front (0°): steel visor, red tunic, golden sword edge on left (-X), blue shield edge on right (+X)
+ * - right (90°, +X): blue round shield, face on left (+Z), wooden backpack on right (-Z)
+ * - back (180°, -Z): wooden backpack with strap, shield on left (+X), sword on right (-X)
+ * - left (270°, -X): golden sword pointing forward (+Z), backpack on left (-Z)
+ */
+export function createDemoMultiViewSet(): { angle: ViewAngle; label: string; canvas: HTMLCanvasElement }[] {
+  const legend: Record<string, string> = {
+    M: '#94a3b8', // helmet steel
+    m: '#64748b', // helmet shade
+    E: '#0f172a', // visor dark
+    P: '#ef4444', // crest plume
+    R: '#dc2626', // red tunic
+    r: '#991b1b', // tunic shade
+    G: '#fbbf24', // gold trim / sword
+    g: '#d97706', // sword shade
+    B: '#2563eb', // blue shield
+    b: '#1d4ed8', // shield shade
+    W: '#92400e', // wood backpack / handle
+    w: '#78350f', // wood shade
+    S: '#f4c29f', // skin
+    L: '#1e3a8a', // pants
+    D: '#1f2937', // boots
+  };
+
+  const make = (grid: string[]): HTMLCanvasElement => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 20;
+    canvas.height = 20;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      for (let y = 0; y < 20; y++) {
+        for (let x = 0; x < 20; x++) {
+          const ch = grid[y]?.[x];
+          if (ch && legend[ch]) {
+            ctx.fillStyle = legend[ch];
+            ctx.fillRect(x, y, 1, 1);
+          }
+        }
+      }
+    }
+    return canvas;
+  };
+
+  // Front (0°): u = +X -> sword on left (-X), shield on right (+X)
+  const front = [
+    '.........PP.........',
+    '........PPPP........',
+    '.......MMMMMM.......',
+    '......MMMMMMMM......',
+    '......MEEEEEEM......',
+    '......MSSESSEM......',
+    '......MMMMMMMM......',
+    '...G...mRRRRm...B...',
+    '...G..RRRRRRRR..BB..',
+    '...G..RGGGGGRR..BB..',
+    '...g..SRRRRRRS..BB..',
+    '..WWW.SRRRRRRS..BB..',
+    '...W..rRRRRRRr..B...',
+    '......GGGGGGGG......',
+    '......LLL..LLL......',
+    '......LLL..LLL......',
+    '......LLL..LLL......',
+    '......DDD..DDD......',
+    '.....DDDD..DDDD.....',
+    '....................',
+  ];
+
+  // Right (90°, +X): u = -Z -> front (+Z) on left, back (-Z) on right, shield in center
+  const right = [
+    '.........PP.........',
+    '.......PPPPPP.......',
+    '......MMMMMMMM......',
+    '.....MMMMMMMMMM.....',
+    '.....EEMMMMMMMM.....',
+    '.....SSMMMMMMMM.....',
+    '......MMMMMMMM......',
+    '......mRRRRRmmWW....',
+    '......RRRRRRWWWW....',
+    '......BBBBBBWWWW....',
+    '.....BBBBBBBBWWW....',
+    '.....BBGGGGGBWWW....',
+    '.....BBBBBBBBWWw....',
+    '......BBBBBB.WW.....',
+    '......LLLLLL........',
+    '......LLLLLL........',
+    '......LLLLLL........',
+    '......DDDDDD........',
+    '.....DDDDDDD........',
+    '....................',
+  ];
+
+  // Back (180°, -Z): u = -X -> shield on left (+X), sword on right (-X), backpack in center
+  const back = [
+    '.........PP.........',
+    '........PPPP........',
+    '.......MMMMMM.......',
+    '......MMMMMMMM......',
+    '......mmmmmmmm......',
+    '......MMMMMMMM......',
+    '......mMMMMMMm......',
+    '...B...WWWWWW...G...',
+    '..BB..WWWWWWWW..G...',
+    '..BB..WwGGGGwW..G...',
+    '..BB..WWWWWWWW..g...',
+    '..BB..WWWWWWWW.WWW..',
+    '...B..wWWWWWWw..W...',
+    '......GGGGGGGG......',
+    '......LLL..LLL......',
+    '......LLL..LLL......',
+    '......LLL..LLL......',
+    '......DDD..DDD......',
+    '.....DDDD..DDDD.....',
+    '....................',
+  ];
+
+  // Left (270°, -X): u = +Z -> back (-Z) on left, front (+Z) on right, sword pointing forward
+  const left = [
+    '.........PP.........',
+    '.......PPPPPP.......',
+    '......MMMMMMMM......',
+    '.....MMMMMMMMMM.....',
+    '.....MMMMMMMMEE.....',
+    '.....MMMMMMMMSS.....',
+    '......MMMMMMMM......',
+    '....WWmmRRRRRm..GG..',
+    '....WWWWRRRRRR..GG..',
+    '....WWWWRRRRRR.GGG..',
+    '....WWWRRRRRRRGGG...',
+    '....WWWRRRWWGGGG....',
+    '....wWWrrRWWWWg.....',
+    '.....WW.GGGGGG......',
+    '........LLLLLL......',
+    '........LLLLLL......',
+    '........LLLLLL......',
+    '........DDDDDD......',
+    '.......DDDDDDD......',
+    '....................',
+  ];
+
+  return [
+    { angle: 'front', label: 'Demo Frente (0°)', canvas: make(front) },
+    { angle: 'right', label: 'Demo Derecha (90°)', canvas: make(right) },
+    { angle: 'back', label: 'Demo Atrás (180°)', canvas: make(back) },
+    { angle: 'left', label: 'Demo Izquierda (270°)', canvas: make(left) },
+  ];
 }

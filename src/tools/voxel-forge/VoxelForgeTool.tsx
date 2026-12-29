@@ -5,6 +5,7 @@ import {
   Box,
   Camera,
   Download,
+  FlipHorizontal2,
   Grid3x3,
   ImagePlus,
   Pipette,
@@ -18,23 +19,70 @@ import { rgbToHex, type RGB } from '../../core/color';
 import { downloadCanvasPng } from '../../core/export';
 import {
   buildVoxelGeometry,
+  buildVoxelsFromMultiView,
   buildVoxelsFromReference,
+  createDemoMultiViewSet,
   createDemoReferenceCanvas,
   exportVoxelGlb,
   exportVoxelMagicaVox,
   exportVoxelObj,
   sampleImageToPixelMatrix,
+  sampleMultiViewSet,
   type DemoPresetId,
   type SampledImage,
+  type ViewAngle,
   type VoxelMode,
   type VoxelShapeStyle,
 } from '../../core/voxelizer';
 
+interface ReferenceViewItem {
+  id: string;
+  source: HTMLImageElement | HTMLCanvasElement;
+  label: string;
+  angle: ViewAngle;
+  flipX: boolean;
+  isDemo?: boolean;
+}
+
 const QUICK_RESOLUTIONS = [32, 48, 64, 96, 128];
 
+const VIEW_ANGLE_OPTIONS: { value: ViewAngle; label: string; short: string }[] = [
+  { value: 'front', label: 'Frente (0°)', short: 'Frente' },
+  { value: 'front-right', label: '3/4 Der (45°)', short: '3/4 Der' },
+  { value: 'right', label: 'Derecha (90°)', short: 'Derecha' },
+  { value: 'back-right', label: '3/4 Atrás Der (135°)', short: '3/4 A.Der' },
+  { value: 'back', label: 'Atrás (180°)', short: 'Atrás' },
+  { value: 'back-left', label: '3/4 Atrás Izq (225°)', short: '3/4 A.Izq' },
+  { value: 'left', label: 'Izquierda (270°)', short: 'Izquierda' },
+  { value: 'front-left', label: '3/4 Izq (315°)', short: '3/4 Izq' },
+  { value: 'top', label: 'Arriba (Top)', short: 'Arriba' },
+  { value: 'bottom', label: 'Abajo (Bottom)', short: 'Abajo' },
+];
+
+const ANGLE_PRIORITY: ViewAngle[] = [
+  'front',
+  'right',
+  'back',
+  'left',
+  'top',
+  'front-right',
+  'back-right',
+  'back-left',
+  'front-left',
+  'bottom',
+];
+
+const ANGLE_SHORT_MAP = Object.fromEntries(
+  VIEW_ANGLE_OPTIONS.map((o) => [o.value, o.short])
+) as Record<ViewAngle, string>;
+
 const MODE_LABELS: Record<VoxelMode, { title: string; hint: string }> = {
+  'multi-view': {
+    title: 'Multi-Ángulo 3D (Visual Hull)',
+    hint: 'Talla el volumen cruzando 2 o más ángulos y proyecta cada color desde la vista más directa con Z-buffer.',
+  },
   volumetric: {
-    title: 'Volumen 3D Real (Personaje / Objeto)',
+    title: 'Volumen 3D Real (1 Vista)',
     hint: 'Esculpe secciones equilibradas por cada parte con separación de extremidades, relieve y espalda limpia.',
   },
   inflate: {
@@ -53,40 +101,134 @@ const MODE_LABELS: Record<VoxelMode, { title: string; hint: string }> = {
     title: 'Revolución 360° (Cilíndrico)',
     hint: 'Gira la silueta 360° — ideal para pociones, copas, barriles o torres.',
   },
-  'dual-view': {
-    title: 'Frente + Perfil (2 Vistas)',
-    hint: 'Cruza una imagen frontal y otra lateral para tallar el volumen real exacto.',
-  },
 };
 
-function drawSampledPreview(canvas: HTMLCanvasElement, sampled: SampledImage): void {
+function inferAngleFromFilename(name: string, usedAngles: Set<ViewAngle>): ViewAngle {
+  const lower = name.toLowerCase();
+  let match: ViewAngle | null = null;
+
+  if (/45|front[_\s-]?right|frente[_\s-]?der/.test(lower)) match = 'front-right';
+  else if (/135|back[_\s-]?right|atras[_\s-]?der/.test(lower)) match = 'back-right';
+  else if (/225|back[_\s-]?left|atras[_\s-]?izq/.test(lower)) match = 'back-left';
+  else if (/315|front[_\s-]?left|frente[_\s-]?izq/.test(lower)) match = 'front-left';
+  else if (/back|atras|espalda|rear|180/.test(lower)) match = 'back';
+  else if (/right|derecha|\bder\b|90/.test(lower)) match = 'right';
+  else if (/left|izquierda|\bizq\b|270/.test(lower)) match = 'left';
+  else if (/top|arriba|cenital/.test(lower)) match = 'top';
+  else if (/bottom|abajo|inferior/.test(lower)) match = 'bottom';
+  else if (/front|frente|\b0\b/.test(lower)) match = 'front';
+  else if (/side|perfil|lateral/.test(lower)) {
+    match = usedAngles.has('right') ? 'left' : 'right';
+  }
+
+  if (match) return match;
+  return ANGLE_PRIORITY.find((a) => !usedAngles.has(a)) ?? 'front';
+}
+
+function makeViewId(): string {
+  return `v-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function drawSampledPreview(canvas: HTMLCanvasElement, sampled: SampledImage | undefined): void {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
+  const cw = canvas.width;
+  const ch = canvas.height;
+  ctx.clearRect(0, 0, cw, ch);
+  if (!sampled || sampled.width === 0 || sampled.height === 0) return;
+
   const { width, height, pixels } = sampled;
-  const cellW = canvas.width / width;
-  const cellH = canvas.height / height;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const scale = Math.min(cw / width, ch / height);
+  const drawW = width * scale;
+  const drawH = height * scale;
+  const offX = (cw - drawW) / 2;
+  const offY = (ch - drawH) / 2;
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const c = pixels[y * width + x];
       if (c) {
         ctx.fillStyle = `rgb(${c.r}, ${c.g}, ${c.b})`;
-        ctx.fillRect(Math.floor(x * cellW), Math.floor(y * cellH), Math.ceil(cellW), Math.ceil(cellH));
+        ctx.fillRect(Math.floor(offX + x * scale), Math.floor(offY + y * scale), Math.ceil(scale), Math.ceil(scale));
       }
     }
   }
 }
 
-export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
-  const [frontSource, setFrontSource] = useState<HTMLImageElement | HTMLCanvasElement>(() =>
-    createDemoReferenceCanvas('hero')
+function ViewThumbnail({
+  sampled,
+  onPickBg,
+}: {
+  sampled: SampledImage | undefined;
+  onPickBg: (rgb: RGB) => void;
+}) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (ref.current) drawSampledPreview(ref.current, sampled);
+  }, [sampled]);
+
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.stopPropagation();
+    if (!sampled || sampled.width === 0 || sampled.height === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const mx = ((e.clientX - rect.left) / rect.width) * e.currentTarget.width;
+    const my = ((e.clientY - rect.top) / rect.height) * e.currentTarget.height;
+    const scale = Math.min(e.currentTarget.width / sampled.width, e.currentTarget.height / sampled.height);
+    const drawW = sampled.width * scale;
+    const drawH = sampled.height * scale;
+    const offX = (e.currentTarget.width - drawW) / 2;
+    const offY = (e.currentTarget.height - drawH) / 2;
+    const x = Math.floor((mx - offX) / scale);
+    const y = Math.floor((my - offY) / scale);
+    if (x < 0 || x >= sampled.width || y < 0 || y >= sampled.height) return;
+    const picked = sampled.pixels[y * sampled.width + x];
+    if (picked) {
+      onPickBg({ r: picked.r, g: picked.g, b: picked.b });
+    }
+  };
+
+  return (
+    <canvas
+      ref={ref}
+      width={72}
+      height={72}
+      className="view-card-thumb checkerboard"
+      title="Toca un píxel de fondo para eliminarlo"
+      onClick={handleClick}
+    />
   );
-  const [frontLabel, setFrontLabel] = useState<string>('Preset: Personaje');
-  const [sideSource, setSideSource] = useState<HTMLImageElement | HTMLCanvasElement | null>(null);
-  const [sideLabel, setSideLabel] = useState<string>('');
-  const [backSource, setBackSource] = useState<HTMLImageElement | HTMLCanvasElement | null>(null);
-  const [backLabel, setBackLabel] = useState<string>('');
+}
+
+function readImageFromFile(file: File): Promise<{ img: HTMLImageElement; name: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => resolve({ img, name: file.name });
+      img.onerror = () => reject(new Error(`No se pudo cargar ${file.name}`));
+      img.src = String(reader.result);
+    };
+    reader.onerror = () => reject(new Error(`No se pudo leer ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function hasDepthAngle(items: ReferenceViewItem[]): boolean {
+  return items.length >= 2 && items.some((v) => v.angle !== 'front' && v.angle !== 'back');
+}
+
+export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
+  const [views, setViews] = useState<ReferenceViewItem[]>(() => [
+    {
+      id: makeViewId(),
+      source: createDemoReferenceCanvas('hero'),
+      label: 'Preset: Personaje',
+      angle: 'front',
+      flipX: false,
+      isDemo: true,
+    },
+  ]);
 
   const [mode, setMode] = useState<VoxelMode>('volumetric');
   const [shapeStyle, setShapeStyle] = useState<VoxelShapeStyle>('chibi-voxel');
@@ -94,6 +236,10 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [volumeFactor, setVolumeFactor] = useState<number>(0.75);
   const [reliefStrength, setReliefStrength] = useState<number>(0.45);
   const [depth, setDepth] = useState<number>(12);
+  const [hullTolerance, setHullTolerance] = useState<number>(1);
+  const [hullRounding, setHullRounding] = useState<number>(0.25);
+  const [softConsensus, setSoftConsensus] = useState<boolean>(false);
+
   const [removeBackground, setRemoveBackground] = useState<boolean>(true);
   const [bgTolerance, setBgTolerance] = useState<number>(48);
   const [customBgColor, setCustomBgColor] = useState<RGB | null>(null);
@@ -108,23 +254,20 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [autoRotate, setAutoRotate] = useState<boolean>(true);
   const [showFloorGrid, setShowFloorGrid] = useState<boolean>(true);
   const [wireframe, setWireframe] = useState<boolean>(false);
-  const [isDraggingFront, setIsDraggingFront] = useState<boolean>(false);
+  const [isDragging, setIsDragging] = useState<boolean>(false);
   const [frameTrigger, setFrameTrigger] = useState<number>(0);
 
-  // Defer heavy numeric sliders so mobile dragging remains responsive
   const deferredResolution = useDeferredValue(resolution);
   const deferredVolumeFactor = useDeferredValue(volumeFactor);
   const deferredReliefStrength = useDeferredValue(reliefStrength);
   const deferredDepth = useDeferredValue(depth);
   const deferredBgTolerance = useDeferredValue(bgTolerance);
+  const deferredHullTolerance = useDeferredValue(hullTolerance);
+  const deferredHullRounding = useDeferredValue(hullRounding);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const frontPreviewRef = useRef<HTMLCanvasElement | null>(null);
-  const sidePreviewRef = useRef<HTMLCanvasElement | null>(null);
-  const backPreviewRef = useRef<HTMLCanvasElement | null>(null);
-  const frontInputRef = useRef<HTMLInputElement | null>(null);
-  const sideInputRef = useRef<HTMLInputElement | null>(null);
-  const backInputRef = useRef<HTMLInputElement | null>(null);
+  const mainInputRef = useRef<HTMLInputElement | null>(null);
+  const appendInputRef = useRef<HTMLInputElement | null>(null);
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -133,7 +276,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const meshRef = useRef<THREE.Mesh | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
 
-  const { sampledFront, sampledSide, sampledBack, voxelModel } = useMemo(() => {
+  const { sampledById, detectedBg, voxelModel } = useMemo(() => {
     const sampleOpts = {
       removeBackground,
       bgTolerance: deferredBgTolerance,
@@ -143,16 +286,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       studioPalette: activePalette,
     };
 
-    const sFront = sampleImageToPixelMatrix(frontSource, deferredResolution, sampleOpts);
-    const sSide = sideSource ? sampleImageToPixelMatrix(sideSource, deferredResolution, sampleOpts) : null;
-    const sBack = backSource
-      ? sampleImageToPixelMatrix(backSource, deferredResolution, {
-          ...sampleOpts,
-          customBgColor: null,
-        })
-      : null;
-
-    const model = buildVoxelsFromReference(sFront, sSide, sBack, {
+    const buildOpts = {
       resolution: deferredResolution,
       depth: deferredDepth,
       volumeFactor: deferredVolumeFactor,
@@ -168,19 +302,84 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       cleanBack,
       mirrorBack,
       sideShade,
+      hullTolerance: deferredHullTolerance,
+      hullRounding: deferredHullRounding,
+      softConsensus,
+    };
+
+    const map = new Map<string, SampledImage>();
+
+    if (mode === 'multi-view' && views.length >= 2) {
+      const mvResult = sampleMultiViewSet(
+        views.map((v) => ({ source: v.source, angle: v.angle, flipX: v.flipX })),
+        deferredResolution,
+        sampleOpts
+      );
+      mvResult.sampledViews.forEach((sv, idx) => {
+        map.set(views[idx].id, sv.image);
+      });
+      const primaryBg =
+        mvResult.sampledViews.find((sv) => sv.angle === 'front')?.image.detectedBg ??
+        mvResult.sampledViews.find((sv) => sv.image.detectedBg !== null)?.image.detectedBg ??
+        null;
+
+      const model = buildVoxelsFromMultiView(
+        mvResult.sampledViews,
+        {
+          sharedHeight: mvResult.sharedHeight,
+          estWidthX: mvResult.estWidthX,
+          estDepthZ: mvResult.estDepthZ,
+        },
+        buildOpts
+      );
+      return { sampledById: map, detectedBg: primaryBg, voxelModel: model };
+    }
+
+    // Single-view (or optional front + back) pipeline
+    views.forEach((v) => {
+      map.set(
+        v.id,
+        sampleImageToPixelMatrix(v.source, deferredResolution, {
+          ...sampleOpts,
+          flipX: v.flipX,
+        })
+      );
     });
 
-    return { sampledFront: sFront, sampledSide: sSide, sampledBack: sBack, voxelModel: model };
+    const primaryItem = views.find((v) => v.angle === 'front') ?? views[0];
+    const backItem = views.find((v) => v.angle === 'back' && v.id !== primaryItem?.id) ?? null;
+    const primarySample = primaryItem ? map.get(primaryItem.id) ?? null : null;
+    const backSample = backItem ? map.get(backItem.id) ?? null : null;
+
+    const model = primarySample
+      ? buildVoxelsFromReference(primarySample, backSample, buildOpts)
+      : {
+          voxels: [],
+          totalVoxelCount: 0,
+          sizeX: 0,
+          sizeY: 0,
+          sizeZ: 0,
+          minX: 0,
+          minY: 0,
+          minZ: 0,
+        };
+
+    return {
+      sampledById: map,
+      detectedBg: primarySample?.detectedBg ?? null,
+      voxelModel: model,
+    };
   }, [
-    frontSource,
-    sideSource,
-    backSource,
+    views,
+    mode,
     deferredResolution,
     deferredDepth,
     deferredVolumeFactor,
     shapeStyle,
     deferredReliefStrength,
-    mode,
+    deferredHullTolerance,
+    deferredHullRounding,
+    softConsensus,
     removeBackground,
     deferredBgTolerance,
     customBgColor,
@@ -202,24 +401,6 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       geometry.dispose();
     };
   }, [geometry]);
-
-  useEffect(() => {
-    if (frontPreviewRef.current) {
-      drawSampledPreview(frontPreviewRef.current, sampledFront);
-    }
-  }, [sampledFront]);
-
-  useEffect(() => {
-    if (sidePreviewRef.current && sampledSide) {
-      drawSampledPreview(sidePreviewRef.current, sampledSide);
-    }
-  }, [sampledSide]);
-
-  useEffect(() => {
-    if (backPreviewRef.current && sampledBack) {
-      drawSampledPreview(backPreviewRef.current, sampledBack);
-    }
-  }, [sampledBack]);
 
   // Initialize Three.js scene once
   useEffect(() => {
@@ -371,67 +552,119 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     }
   }, [roughness, wireframe]);
 
-  const loadImageFile = useCallback(
-    (file: File, target: 'front' | 'side' | 'back') => {
-      if (!file.type.startsWith('image/')) {
-        notify('Por favor selecciona un archivo de imagen (PNG, JPG, WebP)');
+  const handleUploadFiles = useCallback(
+    async (fileList: FileList | File[], forceAppend: boolean) => {
+      const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+      if (files.length === 0) {
+        notify('Selecciona una o más imágenes (PNG, JPG, WebP)');
         return;
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        const img = new Image();
-        img.onload = () => {
-          if (target === 'front') {
-            setCustomBgColor(null);
-            setFrontSource(img);
-            setFrontLabel(file.name);
-            setResolution((r) => (r < 48 ? 64 : r));
-            setFrameTrigger((t) => t + 1);
-            notify(`Referencia cargada: ${file.name}`);
-          } else if (target === 'side') {
-            setSideSource(img);
-            setSideLabel(file.name);
-            setMode('dual-view');
-            setFrameTrigger((t) => t + 1);
-            notify(`Referencia lateral cargada: ${file.name}`);
-          } else {
-            setBackSource(img);
-            setBackLabel(file.name);
-            notify(`Vista trasera cargada: ${file.name}`);
-          }
-        };
-        img.src = String(reader.result);
-      };
-      reader.readAsDataURL(file);
+
+      try {
+        const loaded = await Promise.all(files.map(readImageFromFile));
+        const shouldReplaceDemo = !forceAppend && views.every((v) => v.isDemo);
+        const baseItems = shouldReplaceDemo ? [] : views;
+        const usedAngles = new Set<ViewAngle>(baseItems.map((v) => v.angle));
+
+        const added: ReferenceViewItem[] = loaded.map(({ img, name }) => {
+          const angle = inferAngleFromFilename(name, usedAngles);
+          usedAngles.add(angle);
+          return {
+            id: makeViewId(),
+            source: img,
+            label: name,
+            angle,
+            flipX: false,
+            isDemo: false,
+          };
+        });
+
+        const nextViews = [...baseItems, ...added];
+        if (shouldReplaceDemo) setCustomBgColor(null);
+        setViews(nextViews);
+        setResolution((r) => (r < 48 ? 64 : r));
+        if (hasDepthAngle(nextViews)) {
+          setMode('multi-view');
+        }
+        setFrameTrigger((t) => t + 1);
+        notify(
+          added.length === 1
+            ? `Vista agregada: ${added[0].label} (${ANGLE_SHORT_MAP[added[0].angle]})`
+            : `${added.length} ángulos cargados para tallado 3D`
+        );
+      } catch {
+        notify('No se pudo leer una o más imágenes');
+      }
     },
-    [notify]
+    [views, notify]
   );
 
-  const handlePickBgFromPreview = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    e.stopPropagation();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.floor(((e.clientX - rect.left) / rect.width) * sampledFront.width);
-    const y = Math.floor(((e.clientY - rect.top) / rect.height) * sampledFront.height);
-    const picked = sampledFront.pixels[y * sampledFront.width + x];
-    if (picked) {
-      setCustomBgColor({ r: picked.r, g: picked.g, b: picked.b });
-      setRemoveBackground(true);
-      notify(`Fondo seleccionado: ${rgbToHex(picked)}`);
-    }
-  };
-
-  const selectPreset = (preset: DemoPresetId, label: string, recommendedMode: VoxelMode, res = 24) => {
+  const selectSinglePreset = (preset: DemoPresetId, label: string, recommendedMode: VoxelMode, res = 24) => {
     setCustomBgColor(null);
-    setFrontSource(createDemoReferenceCanvas(preset));
-    setFrontLabel(`Preset: ${label}`);
-    setSideSource(null);
-    setSideLabel('');
-    setBackSource(null);
-    setBackLabel('');
+    setViews([
+      {
+        id: makeViewId(),
+        source: createDemoReferenceCanvas(preset),
+        label: `Preset: ${label}`,
+        angle: 'front',
+        flipX: false,
+        isDemo: true,
+      },
+    ]);
     setResolution(res);
     setMode(recommendedMode);
     setFrameTrigger((t) => t + 1);
   };
+
+  const selectDemoMultiView = () => {
+    setCustomBgColor(null);
+    const demoSet = createDemoMultiViewSet();
+    setViews(
+      demoSet.map((d) => ({
+        id: makeViewId(),
+        source: d.canvas,
+        label: d.label,
+        angle: d.angle,
+        flipX: false,
+        isDemo: true,
+      }))
+    );
+    setResolution(24);
+    setMode('multi-view');
+    setHullTolerance(0);
+    setHullRounding(0.2);
+    setFrameTrigger((t) => t + 1);
+    notify('Demo 4 Vistas cargada (Frente, Derecha, Atrás, Izquierda)');
+  };
+
+  const updateViewAngle = (id: string, angle: ViewAngle) => {
+    setViews((prev) => {
+      const next = prev.map((v) => (v.id === id ? { ...v, angle } : v));
+      return next;
+    });
+  };
+
+  const toggleViewFlipX = (id: string) => {
+    setViews((prev) => prev.map((v) => (v.id === id ? { ...v, flipX: !v.flipX } : v)));
+  };
+
+  const removeView = (id: string) => {
+    setViews((prev) => (prev.length <= 1 ? prev : prev.filter((v) => v.id !== id)));
+  };
+
+  const handleClearViews = () => {
+    selectSinglePreset('hero', 'Personaje', 'volumetric', 24);
+    notify('Vistas reiniciadas al preset inicial');
+  };
+
+  const handlePickBg = useCallback(
+    (rgb: RGB) => {
+      setCustomBgColor(rgb);
+      setRemoveBackground(true);
+      notify(`Fondo seleccionado: ${rgbToHex(rgb)}`);
+    },
+    [notify]
+  );
 
   const handleExportGlb = async () => {
     if (!meshRef.current || voxelModel.voxels.length === 0) return;
@@ -468,112 +701,196 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     notify('Render 3D PNG transparente guardado');
   };
 
-  const activeBgHex = sampledFront.detectedBg ? rgbToHex(sampledFront.detectedBg) : null;
+  const activeBgHex = detectedBg ? rgbToHex(detectedBg) : null;
+  const activeDepthCarving = hasDepthAngle(views);
 
   return (
     <div className="tool-workspace-grid">
-      {/* Left column: Reference image & Sculpting settings */}
+      {/* Left column: Multi-angle references & Sculpting settings */}
       <aside className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <h3 className="panel-title">Imagen de Referencia</h3>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h3 className="panel-title" style={{ margin: 0 }}>
+            Referencias ({views.length})
+          </h3>
+          {views.length > 1 && (
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '3px 7px', fontSize: 10 }}
+              onClick={handleClearViews}
+            >
+              Limpiar vistas
+            </button>
+          )}
+        </div>
 
         <div
-          className={`dropzone-box ${isDraggingFront ? 'dragging' : ''}`}
-          onClick={() => frontInputRef.current?.click()}
+          className={`dropzone-box ${isDragging ? 'dragging' : ''}`}
+          onClick={() => mainInputRef.current?.click()}
           onDragOver={(e) => {
             e.preventDefault();
-            setIsDraggingFront(true);
+            setIsDragging(true);
           }}
-          onDragLeave={() => setIsDraggingFront(false)}
+          onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => {
             e.preventDefault();
-            setIsDraggingFront(false);
-            const file = e.dataTransfer.files?.[0];
-            if (file) loadImageFile(file, 'front');
+            setIsDragging(false);
+            if (e.dataTransfer.files?.length) {
+              void handleUploadFiles(e.dataTransfer.files, false);
+            }
           }}
         >
-          <canvas
-            ref={frontPreviewRef}
-            width={88}
-            height={88}
-            className="checkerboard"
-            title="Haz clic en un píxel de fondo para eliminarlo"
-            onClick={handlePickBgFromPreview}
+          <div
             style={{
-              borderRadius: 6,
-              imageRendering: 'pixelated',
-              border: '1px solid var(--border-subtle)',
-              cursor: 'crosshair',
+              width: 38,
+              height: 38,
+              borderRadius: 8,
+              background: 'var(--accent-soft)',
+              color: 'var(--accent-hover)',
+              display: 'grid',
+              placeItems: 'center',
               flexShrink: 0,
             }}
-          />
+          >
+            <Upload size={18} />
+          </div>
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
-              <Upload size={13} /> Subir imagen
-            </div>
-            <div
-              style={{
-                fontSize: 11,
-                color: 'var(--text-muted)',
-                marginTop: 3,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={frontLabel}
-            >
-              {frontLabel}
-            </div>
-            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 3 }}>
-              <Pipette size={10} style={{ verticalAlign: 'middle' }} /> Toca el preview para marcar color de fondo
+            <div style={{ fontSize: 12, fontWeight: 600 }}>Subir 1 o varias imágenes</div>
+            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2, lineHeight: 1.3 }}>
+              Arrastra varios ángulos a la vez (frente, perfil, atrás, arriba) · PNG, JPG o WebP
             </div>
           </div>
           <input
-            ref={frontInputRef}
+            ref={mainInputRef}
             type="file"
             accept="image/*"
+            multiple
             style={{ display: 'none' }}
             onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) loadImageFile(file, 'front');
+              if (e.target.files?.length) {
+                void handleUploadFiles(e.target.files, false);
+              }
               e.target.value = '';
             }}
           />
+        </div>
+
+        <div className="views-list">
+          {views.map((view) => (
+            <div key={view.id} className="view-card">
+              <ViewThumbnail sampled={sampledById.get(view.id)} onPickBg={handlePickBg} />
+              <div className="view-card-body">
+                <div className="view-card-top">
+                  <span className="view-card-name" title={view.label}>
+                    {view.label}
+                  </span>
+                </div>
+                <div className="view-card-controls">
+                  <select
+                    className="field-select"
+                    value={view.angle}
+                    onChange={(e) => updateViewAngle(view.id, e.target.value as ViewAngle)}
+                  >
+                    {VIEW_ANGLE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className={`btn btn-icon ${view.flipX ? 'btn-active' : ''}`}
+                    style={{ padding: 5 }}
+                    onClick={() => toggleViewFlipX(view.id)}
+                    title="Voltear horizontalmente"
+                  >
+                    <FlipHorizontal2 size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    style={{ padding: 5 }}
+                    onClick={() => removeView(view.id)}
+                    disabled={views.length <= 1}
+                    title="Eliminar vista"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="btn"
+          style={{ width: '100%' }}
+          onClick={() => appendInputRef.current?.click()}
+        >
+          <ImagePlus size={14} /> Agregar otro ángulo
+        </button>
+        <input
+          ref={appendInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              void handleUploadFiles(e.target.files, true);
+            }
+            e.target.value = '';
+          }}
+        />
+
+        <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: -4 }}>
+          <Pipette size={10} style={{ verticalAlign: 'middle' }} /> Toca una miniatura para marcar su color de fondo
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 3px', fontSize: 11 }}
-            onClick={() => selectPreset('hero', 'Personaje', 'volumetric', 24)}
+            style={{ padding: '5px 2px', fontSize: 10 }}
+            onClick={() => selectSinglePreset('hero', 'Personaje', 'volumetric', 24)}
           >
             Héroe
           </button>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 3px', fontSize: 11 }}
-            onClick={() => selectPreset('potion', 'Poción', 'lathe', 24)}
+            style={{ padding: '5px 2px', fontSize: 10 }}
+            onClick={() => selectSinglePreset('potion', 'Poción', 'lathe', 24)}
           >
             Poción
           </button>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 3px', fontSize: 11 }}
-            onClick={() => selectPreset('sword', 'Espada', 'extrude', 24)}
+            style={{ padding: '5px 2px', fontSize: 10 }}
+            onClick={() => selectSinglePreset('sword', 'Espada', 'extrude', 24)}
           >
             Espada
           </button>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 3px', fontSize: 11 }}
-            onClick={() => selectPreset('slime', 'Slime', 'volumetric', 24)}
+            style={{ padding: '5px 2px', fontSize: 10 }}
+            onClick={() => selectSinglePreset('slime', 'Slime', 'volumetric', 24)}
           >
             Slime
           </button>
         </div>
+
+        <button
+          type="button"
+          className="btn btn-active"
+          style={{ width: '100%', fontSize: 11 }}
+          onClick={selectDemoMultiView}
+        >
+          <Box size={13} /> Probar Demo 4 Vistas (0° / 90° / 180° / 270°)
+        </button>
 
         <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
           <h3 className="panel-title">Esculpido 3D</h3>
@@ -596,58 +913,64 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             </span>
           </div>
 
-          {mode === 'dual-view' && (
-            <div className="field-group">
-              <label className="field-label">
-                <span>Vista lateral (Perfil)</span>
-                {sideSource && (
-                  <button
-                    type="button"
-                    className="btn btn-icon"
-                    style={{ padding: 2 }}
-                    onClick={() => {
-                      setSideSource(null);
-                      setSideLabel('');
-                    }}
-                    title="Quitar vista lateral"
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                )}
-              </label>
-              <button
-                type="button"
-                className="btn"
-                style={{ width: '100%', justifyContent: 'flex-start', gap: 10 }}
-                onClick={() => sideInputRef.current?.click()}
-              >
-                {sideSource ? (
-                  <canvas
-                    ref={sidePreviewRef}
-                    width={32}
-                    height={32}
-                    className="checkerboard"
-                    style={{ borderRadius: 4, imageRendering: 'pixelated' }}
-                  />
+          {mode === 'multi-view' && (
+            <>
+              <div className="angle-status-pill">
+                {activeDepthCarving ? (
+                  <>
+                    <strong>{views.length} ángulos activos:</strong>{' '}
+                    {views.map((v) => ANGLE_SHORT_MAP[v.angle]).join(', ')}
+                  </>
                 ) : (
-                  <ImagePlus size={15} />
+                  <>
+                    Agrega una vista lateral (Derecha / Izquierda), diagonal o Arriba para tallar profundidad real; mientras tanto usa volumen automático.
+                  </>
                 )}
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {sideLabel || 'Cargar imagen lateral...'}
-                </span>
-              </button>
-              <input
-                ref={sideInputRef}
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) loadImageFile(file, 'side');
-                  e.target.value = '';
-                }}
-              />
-            </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">
+                  <span>Tolerancia de alineación</span>
+                  <span className="mono">{hullTolerance} px</span>
+                </label>
+                <input
+                  type="range"
+                  className="field-range"
+                  min={0}
+                  max={2}
+                  step={1}
+                  value={hullTolerance}
+                  onChange={(e) => setHullTolerance(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">
+                  <span>Suavizado de esquinas</span>
+                  <span className="mono">{Math.round(hullRounding * 100)}%</span>
+                </label>
+                <input
+                  type="range"
+                  className="field-range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={hullRounding}
+                  onChange={(e) => setHullRounding(Number(e.target.value))}
+                />
+              </div>
+
+              {views.length >= 4 && (
+                <label className="checkbox-row" style={{ marginBottom: 10 }}>
+                  <input
+                    type="checkbox"
+                    checked={softConsensus}
+                    onChange={(e) => setSoftConsensus(e.target.checked)}
+                  />
+                  <span>Consenso flexible ({views.length - 1} de {views.length} vistas)</span>
+                </label>
+              )}
+            </>
           )}
 
           <div className="field-group">
@@ -724,58 +1047,6 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                   step={0.05}
                   value={reliefStrength}
                   onChange={(e) => setReliefStrength(Number(e.target.value))}
-                />
-              </div>
-
-              <div className="field-group">
-                <label className="field-label">
-                  <span>Vista trasera opcional (Espalda)</span>
-                  {backSource && (
-                    <button
-                      type="button"
-                      className="btn btn-icon"
-                      style={{ padding: 2 }}
-                      onClick={() => {
-                        setBackSource(null);
-                        setBackLabel('');
-                      }}
-                      title="Quitar vista trasera"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  )}
-                </label>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ width: '100%', justifyContent: 'flex-start', gap: 10 }}
-                  onClick={() => backInputRef.current?.click()}
-                >
-                  {backSource ? (
-                    <canvas
-                      ref={backPreviewRef}
-                      width={28}
-                      height={28}
-                      className="checkerboard"
-                      style={{ borderRadius: 4, imageRendering: 'pixelated' }}
-                    />
-                  ) : (
-                    <ImagePlus size={14} />
-                  )}
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11 }}>
-                    {backLabel || 'Cargar imagen trasera...'}
-                  </span>
-                </button>
-                <input
-                  ref={backInputRef}
-                  type="file"
-                  accept="image/*"
-                  style={{ display: 'none' }}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) loadImageFile(file, 'back');
-                    e.target.value = '';
-                  }}
                 />
               </div>
 
@@ -1074,7 +1345,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             </button>
           </div>
           <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 10, marginBottom: 0, lineHeight: 1.45 }}>
-            Consejo: sube la resolución a <strong>96</strong> o <strong>128</strong> para máximo detalle, y activa <strong>Recortar huecos internos</strong> si tu imagen tiene fondo entre brazos y torso.
+            Consejo: sube vistas de <strong>Frente, Derecha, Atrás e Izquierda</strong> (o prueba la <strong>Demo 4 Vistas</strong>) y sube la resolución a <strong>64–128</strong> para un modelo 3D mucho más fiel.
           </p>
         </div>
       </aside>

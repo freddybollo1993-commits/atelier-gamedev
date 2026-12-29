@@ -499,6 +499,81 @@ button {
   background: var(--accent-soft);
 }
 
+.views-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.view-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.view-card-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  image-rendering: pixelated;
+  cursor: crosshair;
+  flex-shrink: 0;
+}
+
+.view-card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.view-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.view-card-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.view-card-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.view-card-controls .field-select {
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.angle-status-pill {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid rgba(124, 109, 240, 0.35);
+  color: var(--text-primary);
+  margin-bottom: 10px;
+}
+
 .checkbox-row {
   display: flex;
   align-items: center;
