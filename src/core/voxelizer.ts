@@ -4,6 +4,7 @@ import { clamp, hexToRgb, type RGB } from './color';
 import { downloadBlob, downloadTextFile } from './export';
 
 export type VoxelMode = 'volumetric' | 'inflate' | 'extrude' | 'relief' | 'lathe' | 'dual-view';
+export type VoxelShapeStyle = 'chibi-voxel' | 'organic';
 
 export interface PixelCell {
   r: number;
@@ -29,7 +30,8 @@ export interface Voxel {
 }
 
 export interface VoxelModel {
-  voxels: Voxel[];
+  voxels: Voxel[]; // exposed surface voxels only (fast rendering & .vox export)
+  totalVoxelCount: number; // total solid volume including internal voxels
   sizeX: number;
   sizeY: number;
   sizeZ: number;
@@ -42,11 +44,13 @@ export interface VoxelBuildOptions {
   resolution: number;
   depth: number;
   volumeFactor: number; // 0.3..1.4 proportional 3D roundness for volumetric mode
+  shapeStyle: VoxelShapeStyle;
+  reliefStrength: number; // 0..1 front detail luminance displacement
   mode: VoxelMode;
   removeBackground: boolean;
   bgTolerance: number;
   customBgColor: RGB | null;
-  globalChromaKey: boolean; // remove matching bg color even inside enclosed gaps (e.g. between arm & torso)
+  globalChromaKey: boolean; // remove matching bg color even inside enclosed gaps
   useStudioPalette: boolean;
   studioPalette: string[];
   cleanBack: boolean; // infer hair/clothing on back instead of mirroring eyes/face
@@ -78,39 +82,63 @@ function colorDistSq(a: RGB, b: RGB): number {
   return dr * dr + dg * dg + db * db;
 }
 
+function rgbToHueSat(r: number, g: number, b: number): { h: number; s: number } {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  if (max === 0 || d === 0) return { h: 0, s: 0 };
+  const s = d / max;
+  let h = 0;
+  if (max === rn) h = ((gn - bn) / d) % 6;
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  h *= 60;
+  if (h < 0) h += 360;
+  return { h, s };
+}
+
+function hueDistance(h1: number, h2: number): number {
+  const diff = Math.abs(h1 - h2) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
 /**
  * Finds the dominant opaque color along the border of the drawn image rectangle.
- * This works reliably even when the image has non-square aspect ratio (padded with transparent margins).
  */
 function detectBorderBackgroundColor(
-  raw: (PixelCell | null)[],
+  workRgb: Uint8Array,
+  fgMask: Uint8Array,
   res: number,
   x0: number,
   y0: number,
   x1: number,
   y1: number
 ): RGB | null {
-  const samples: PixelCell[] = [];
+  const samples: RGB[] = [];
+  const pushPx = (x: number, y: number) => {
+    const idx = y * res + x;
+    if (fgMask[idx] === 1) {
+      samples.push({ r: workRgb[idx * 3], g: workRgb[idx * 3 + 1], b: workRgb[idx * 3 + 2] });
+    }
+  };
+
   for (let x = x0; x <= x1; x++) {
-    const top = raw[y0 * res + x];
-    const bot = raw[y1 * res + x];
-    if (top) samples.push(top);
-    if (bot) samples.push(bot);
+    pushPx(x, y0);
+    pushPx(x, y1);
   }
   for (let y = y0 + 1; y < y1; y++) {
-    const left = raw[y * res + x0];
-    const right = raw[y * res + x1];
-    if (left) samples.push(left);
-    if (right) samples.push(right);
+    pushPx(x0, y);
+    pushPx(x1, y);
   }
 
-  // If most border pixels are already transparent, the image has a real alpha cutout!
   const perimeterCount = Math.max(1, (x1 - x0 + 1) * 2 + Math.max(0, y1 - y0 - 1) * 2);
   if (samples.length < perimeterCount * 0.35) {
     return null;
   }
 
-  // Quantize to 16-level buckets to find the dominant (mode) background color
   const buckets = new Map<string, { count: number; r: number; g: number; b: number }>();
   for (const s of samples) {
     const key = `${s.r >> 4},${s.g >> 4},${s.b >> 4}`;
@@ -139,9 +167,11 @@ function detectBorderBackgroundColor(
 }
 
 /**
- * Samples an image or canvas onto a crisp pixel matrix, preserving aspect ratio,
- * accurately removing solid backgrounds starting from the ACTUAL image bounds,
- * and optionally quantizing to the studio palette.
+ * Two-stage high-resolution sampling pipeline:
+ * 1) Renders onto a high-res working canvas, removes solid background, strips 2-pass color fringe,
+ *    and despills saturated chroma bleed from edge pixels BEFORE any downsampling happens.
+ * 2) Tightly auto-crops to the foreground bounding box so the entire voxel resolution is used by the subject.
+ * 3) Area-downsamples strictly over foreground pixels so zero background color ever bleeds into voxels.
  */
 export function sampleImageToPixelMatrix(
   source: HTMLImageElement | HTMLCanvasElement,
@@ -155,77 +185,81 @@ export function sampleImageToPixelMatrix(
     studioPalette: string[];
   }
 ): SampledImage {
-  const res = clamp(Math.round(resolution), 8, 64);
-  const canvas = document.createElement('canvas');
-  canvas.width = res;
-  canvas.height = res;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const res = clamp(Math.round(resolution), 12, 128);
+  const workRes = Math.min(384, Math.max(256, res * 4));
+
+  const workCanvas = document.createElement('canvas');
+  workCanvas.width = workRes;
+  workCanvas.height = workRes;
+  const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
     return { width: res, height: res, pixels: new Array(res * res).fill(null), detectedBg: null };
   }
 
   const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
   const srcH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
-  const scale = Math.min(res / Math.max(1, srcW), res / Math.max(1, srcH));
-  const drawW = Math.max(1, Math.round(srcW * scale));
-  const drawH = Math.max(1, Math.round(srcH * scale));
-  const offsetX = Math.floor((res - drawW) / 2);
-  const offsetY = Math.floor((res - drawH) / 2);
+  const workScale = Math.min(workRes / Math.max(1, srcW), workRes / Math.max(1, srcH));
+  const workW = Math.max(1, Math.min(workRes, Math.round(srcW * workScale)));
+  const workH = Math.max(1, Math.min(workRes, Math.round(srcH * workScale)));
+  const workOffX = Math.floor((workRes - workW) / 2);
+  const workOffY = Math.floor((workRes - workH) / 2);
 
-  // Smooth downscale for photos/illustrations, crisp for low-res pixel sprites
-  ctx.imageSmoothingEnabled = srcW > res * 2 || srcH > res * 2;
-  ctx.clearRect(0, 0, res, res);
-  ctx.drawImage(source, offsetX, offsetY, drawW, drawH);
+  ctx.imageSmoothingEnabled = srcW > workRes * 1.5 || srcH > workRes * 1.5;
+  ctx.clearRect(0, 0, workRes, workRes);
+  ctx.drawImage(source, workOffX, workOffY, workW, workH);
 
-  const imgData = ctx.getImageData(0, 0, res, res).data;
-  const raw: (PixelCell | null)[] = new Array(res * res);
+  const imgData = ctx.getImageData(0, 0, workRes, workRes).data;
+  const totalWork = workRes * workRes;
+  const workRgb = new Uint8Array(totalWork * 3);
+  const fgMask = new Uint8Array(totalWork);
 
-  for (let i = 0; i < res * res; i++) {
+  for (let i = 0; i < totalWork; i++) {
     const a = imgData[i * 4 + 3];
-    if (a < 96) {
-      raw[i] = null;
-    } else {
-      raw[i] = {
-        r: imgData[i * 4],
-        g: imgData[i * 4 + 1],
-        b: imgData[i * 4 + 2],
-        a,
-      };
-    }
+    workRgb[i * 3] = imgData[i * 4];
+    workRgb[i * 3 + 1] = imgData[i * 4 + 1];
+    workRgb[i * 3 + 2] = imgData[i * 4 + 2];
+    fgMask[i] = a >= 96 ? 1 : 0;
   }
 
-  const x0 = offsetX;
-  const y0 = offsetY;
-  const x1 = Math.min(res - 1, offsetX + drawW - 1);
-  const y1 = Math.min(res - 1, offsetY + drawH - 1);
+  const x0 = workOffX;
+  const y0 = workOffY;
+  const x1 = Math.min(workRes - 1, workOffX + workW - 1);
+  const y1 = Math.min(workRes - 1, workOffY + workH - 1);
 
-  const detectedBg = options.customBgColor ?? detectBorderBackgroundColor(raw, res, x0, y0, x1, y1);
+  const detectedBg =
+    options.customBgColor ?? detectBorderBackgroundColor(workRgb, fgMask, workRes, x0, y0, x1, y1);
 
   if (options.removeBackground && detectedBg) {
     const tolSq = options.bgTolerance * options.bgTolerance * 3;
-    const matchesBg = (cell: PixelCell | null): boolean => {
-      if (!cell) return false;
-      return colorDistSq(cell, detectedBg) <= tolSq;
+    const bgHS = rgbToHueSat(detectedBg.r, detectedBg.g, detectedBg.b);
+    const isSaturatedBg = bgHS.s > 0.35;
+
+    const matchesBgIdx = (idx: number): boolean => {
+      if (fgMask[idx] === 0) return false;
+      const dr = workRgb[idx * 3] - detectedBg.r;
+      const dg = workRgb[idx * 3 + 1] - detectedBg.g;
+      const db = workRgb[idx * 3 + 2] - detectedBg.b;
+      return dr * dr + dg * dg + db * db <= tolSq;
     };
 
     if (options.globalChromaKey) {
-      // Removes background color everywhere including holes (between arms/legs)
-      for (let i = 0; i < raw.length; i++) {
-        if (matchesBg(raw[i])) {
-          raw[i] = null;
+      for (let i = 0; i < totalWork; i++) {
+        if (matchesBgIdx(i)) {
+          fgMask[i] = 0;
         }
       }
     } else {
-      // Flood-fill from the ACTUAL drawn image edges (fixes non-square portrait/landscape images!)
-      const visited = new Uint8Array(res * res);
-      const queue: number[] = [];
+      const visited = new Uint8Array(totalWork);
+      const queue = new Int32Array(totalWork);
+      let head = 0;
+      let tail = 0;
 
       const enqueue = (x: number, y: number) => {
         if (x < x0 || x > x1 || y < y0 || y > y1) return;
-        const idx = y * res + x;
-        if (!visited[idx] && matchesBg(raw[idx])) {
+        const idx = y * workRes + x;
+        if (!visited[idx] && matchesBgIdx(idx)) {
           visited[idx] = 1;
-          queue.push(idx);
+          queue[tail++] = idx;
         }
       };
 
@@ -238,11 +272,11 @@ export function sampleImageToPixelMatrix(
         enqueue(x1, y);
       }
 
-      while (queue.length > 0) {
-        const idx = queue.pop()!;
-        raw[idx] = null;
-        const x = idx % res;
-        const y = Math.floor(idx / res);
+      while (head < tail) {
+        const idx = queue[head++];
+        fgMask[idx] = 0;
+        const x = idx % workRes;
+        const y = (idx - x) / workRes;
         enqueue(x - 1, y);
         enqueue(x + 1, y);
         enqueue(x, y - 1);
@@ -250,37 +284,199 @@ export function sampleImageToPixelMatrix(
       }
     }
 
-    // Remove 1px color-fringe halo artifacts adjacent to removed background (common in JPGs)
-    const fringeTolSq = (options.bgTolerance + 22) * (options.bgTolerance + 22) * 3;
+    // 2-pass saturated-background fringe removal at high working resolution
+    const fringeTol = isSaturatedBg ? options.bgTolerance + 38 : options.bgTolerance + 24;
+    const fringeTolSq = fringeTol * fringeTol * 3;
     const toStrip: number[] = [];
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const idx = y * res + x;
-        const c = raw[idx];
-        if (!c) continue;
-        const touchesEmpty =
-          (x > 0 && raw[idx - 1] === null) ||
-          (x < res - 1 && raw[idx + 1] === null) ||
-          (y > 0 && raw[idx - res] === null) ||
-          (y < res - 1 && raw[idx + res] === null);
-        if (touchesEmpty && colorDistSq(c, detectedBg) <= fringeTolSq) {
-          toStrip.push(idx);
+
+    for (let pass = 0; pass < 2; pass++) {
+      toStrip.length = 0;
+      for (let y = y0; y <= y1; y++) {
+        const rowOff = y * workRes;
+        for (let x = x0; x <= x1; x++) {
+          const idx = rowOff + x;
+          if (fgMask[idx] === 0) continue;
+          const touchesEmpty =
+            (x > 0 && fgMask[idx - 1] === 0) ||
+            (x < workRes - 1 && fgMask[idx + 1] === 0) ||
+            (y > 0 && fgMask[idx - workRes] === 0) ||
+            (y < workRes - 1 && fgMask[idx + workRes] === 0);
+          if (!touchesEmpty) continue;
+
+          const r = workRgb[idx * 3];
+          const g = workRgb[idx * 3 + 1];
+          const b = workRgb[idx * 3 + 2];
+          const dr = r - detectedBg.r;
+          const dg = g - detectedBg.g;
+          const db = b - detectedBg.b;
+          let strip = dr * dr + dg * dg + db * db <= fringeTolSq;
+
+          if (!strip && isSaturatedBg) {
+            const hs = rgbToHueSat(r, g, b);
+            if (hueDistance(hs.h, bgHS.h) <= 30 && hs.s > 0.28) {
+              strip = true;
+            }
+          }
+
+          if (strip) toStrip.push(idx);
         }
       }
+      for (let i = 0; i < toStrip.length; i++) {
+        fgMask[toStrip[i]] = 0;
+      }
+      if (toStrip.length === 0) break;
     }
-    for (const idx of toStrip) {
-      raw[idx] = null;
+
+    // 1-pass edge color despill for remaining saturated-bg tint on boundary pixels
+    if (isSaturatedBg) {
+      const isInterior = new Uint8Array(totalWork);
+      for (let y = y0 + 1; y < y1; y++) {
+        const rowOff = y * workRes;
+        for (let x = x0 + 1; x < x1; x++) {
+          const idx = rowOff + x;
+          if (fgMask[idx] === 0) continue;
+          if (
+            fgMask[idx - 1] === 1 &&
+            fgMask[idx + 1] === 1 &&
+            fgMask[idx - workRes] === 1 &&
+            fgMask[idx + workRes] === 1 &&
+            fgMask[idx - workRes - 1] === 1 &&
+            fgMask[idx - workRes + 1] === 1 &&
+            fgMask[idx + workRes - 1] === 1 &&
+            fgMask[idx + workRes + 1] === 1
+          ) {
+            isInterior[idx] = 1;
+          }
+        }
+      }
+
+      const patches: { idx: number; r: number; g: number; b: number }[] = [];
+      for (let y = y0; y <= y1; y++) {
+        const rowOff = y * workRes;
+        for (let x = x0; x <= x1; x++) {
+          const idx = rowOff + x;
+          if (fgMask[idx] === 0 || isInterior[idx] === 1) continue;
+          const hs = rgbToHueSat(workRgb[idx * 3], workRgb[idx * 3 + 1], workRgb[idx * 3 + 2]);
+          if (hueDistance(hs.h, bgHS.h) > 38 || hs.s <= 0.22) continue;
+
+          let sr = 0;
+          let sg = 0;
+          let sb = 0;
+          let cnt = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = y + dy;
+            if (ny < y0 || ny > y1) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = x + dx;
+              if (nx < x0 || nx > x1) continue;
+              const nIdx = ny * workRes + nx;
+              if (isInterior[nIdx] === 1) {
+                sr += workRgb[nIdx * 3];
+                sg += workRgb[nIdx * 3 + 1];
+                sb += workRgb[nIdx * 3 + 2];
+                cnt++;
+              }
+            }
+          }
+          if (cnt > 0) {
+            patches.push({
+              idx,
+              r: Math.round(sr / cnt),
+              g: Math.round(sg / cnt),
+              b: Math.round(sb / cnt),
+            });
+          }
+        }
+      }
+      for (let i = 0; i < patches.length; i++) {
+        const p = patches[i];
+        workRgb[p.idx * 3] = p.r;
+        workRgb[p.idx * 3 + 1] = p.g;
+        workRgb[p.idx * 3 + 2] = p.b;
+      }
     }
   }
 
-  // Optional palette quantization
+  // Tight auto-crop to foreground bounds so the subject fills the entire voxel resolution
+  let minFx = workRes;
+  let maxFx = -1;
+  let minFy = workRes;
+  let maxFy = -1;
+
+  for (let y = y0; y <= y1; y++) {
+    const rowOff = y * workRes;
+    for (let x = x0; x <= x1; x++) {
+      if (fgMask[rowOff + x] === 1) {
+        if (x < minFx) minFx = x;
+        if (x > maxFx) maxFx = x;
+        if (y < minFy) minFy = y;
+        if (y > maxFy) maxFy = y;
+      }
+    }
+  }
+
+  const raw: (PixelCell | null)[] = new Array(res * res).fill(null);
+  if (maxFx < minFx || maxFy < minFy) {
+    return { width: res, height: res, pixels: raw, detectedBg };
+  }
+
+  const cropW = maxFx - minFx + 1;
+  const cropH = maxFy - minFy + 1;
+  const fitScale = res / Math.max(cropW, cropH);
+  const drawW = Math.max(1, Math.min(res, Math.round(cropW * fitScale)));
+  const drawH = Math.max(1, Math.min(res, Math.round(cropH * fitScale)));
+  const dstOffX = Math.floor((res - drawW) / 2);
+  const dstOffY = Math.floor((res - drawH) / 2);
+
+  // Pure-foreground area downsampling (background pixels are strictly excluded from RGB averages)
+  for (let vy = 0; vy < drawH; vy++) {
+    const sy0 = clamp(minFy + Math.floor((vy * cropH) / drawH), minFy, maxFy);
+    const sy1 = clamp(minFy + Math.max(sy0 - minFy, Math.ceil(((vy + 1) * cropH) / drawH) - 1), sy0, maxFy);
+
+    for (let vx = 0; vx < drawW; vx++) {
+      const sx0 = clamp(minFx + Math.floor((vx * cropW) / drawW), minFx, maxFx);
+      const sx1 = clamp(minFx + Math.max(sx0 - minFx, Math.ceil(((vx + 1) * cropW) / drawW) - 1), sx0, maxFx);
+
+      let fgCount = 0;
+      let totalCount = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+
+      for (let sy = sy0; sy <= sy1; sy++) {
+        const rowOff = sy * workRes;
+        for (let sx = sx0; sx <= sx1; sx++) {
+          const idx = rowOff + sx;
+          totalCount++;
+          if (fgMask[idx] === 1) {
+            fgCount++;
+            sumR += workRgb[idx * 3];
+            sumG += workRgb[idx * 3 + 1];
+            sumB += workRgb[idx * 3 + 2];
+          }
+        }
+      }
+
+      if (totalCount > 0 && fgCount / totalCount >= 0.42) {
+        raw[(dstOffY + vy) * res + (dstOffX + vx)] = {
+          r: Math.round(sumR / fgCount),
+          g: Math.round(sumG / fgCount),
+          b: Math.round(sumB / fgCount),
+          a: 255,
+        };
+      }
+    }
+  }
+
+  // Optional studio palette quantization
   if (options.useStudioPalette && options.studioPalette.length > 0) {
     const paletteRgb = options.studioPalette.map(hexToRgb);
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i];
       if (c) {
         const nearest = findNearestPaletteColor(c.r, c.g, c.b, paletteRgb);
-        raw[i] = { r: nearest.r, g: nearest.g, b: nearest.b, a: c.a };
+        raw[i] = { r: nearest.r, g: nearest.g, b: nearest.b, a: 255 };
       }
     }
   }
@@ -338,6 +534,95 @@ function computeInnerDistanceMap(img: SampledImage): Float32Array {
   return dist;
 }
 
+/**
+ * Computes internal RGB Sobel gradient magnitude to subtly crease limb/clothing seams in 3D.
+ */
+function computeSeamMap(img: SampledImage): Float32Array {
+  const { width, height, pixels } = img;
+  const seam = new Float32Array(width * height);
+
+  const sampleOr = (x: number, y: number, fallback: PixelCell): PixelCell => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return fallback;
+    return pixels[y * width + x] ?? fallback;
+  };
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const c = pixels[idx];
+      if (!c) continue;
+
+      const tl = sampleOr(x - 1, y - 1, c);
+      const t = sampleOr(x, y - 1, c);
+      const tr = sampleOr(x + 1, y - 1, c);
+      const l = sampleOr(x - 1, y, c);
+      const r = sampleOr(x + 1, y, c);
+      const bl = sampleOr(x - 1, y + 1, c);
+      const b = sampleOr(x, y + 1, c);
+      const br = sampleOr(x + 1, y + 1, c);
+
+      const gxR = tr.r + 2 * r.r + br.r - (tl.r + 2 * l.r + bl.r);
+      const gxG = tr.g + 2 * r.g + br.g - (tl.g + 2 * l.g + bl.g);
+      const gxB = tr.b + 2 * r.b + br.b - (tl.b + 2 * l.b + bl.b);
+
+      const gyR = bl.r + 2 * b.r + br.r - (tl.r + 2 * t.r + tr.r);
+      const gyG = bl.g + 2 * b.g + br.g - (tl.g + 2 * t.g + tr.g);
+      const gyB = bl.b + 2 * b.b + br.b - (tl.b + 2 * t.b + tr.b);
+
+      const mag = Math.hypot(
+        (Math.abs(gxR) + Math.abs(gxG) + Math.abs(gxB)) / 3,
+        (Math.abs(gyR) + Math.abs(gyG) + Math.abs(gyB)) / 3
+      );
+      seam[idx] = clamp(mag / 240, 0, 1);
+    }
+  }
+
+  return seam;
+}
+
+/**
+ * Local luminance relief (-1..+1 relative to 5x5 foreground neighborhood).
+ */
+function computeLocalReliefMap(img: SampledImage): Float32Array {
+  const { width, height, pixels } = img;
+  const lum = new Float32Array(width * height);
+  const relief = new Float32Array(width * height);
+
+  for (let i = 0; i < width * height; i++) {
+    const c = pixels[i];
+    if (c) lum[i] = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+  }
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (!pixels[idx]) continue;
+
+      let sum = 0;
+      let cnt = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          const nIdx = ny * width + nx;
+          if (pixels[nIdx]) {
+            sum += lum[nIdx];
+            cnt++;
+          }
+        }
+      }
+
+      if (cnt > 0) {
+        relief[idx] = clamp((lum[idx] - sum / cnt) / 64, -1, 1);
+      }
+    }
+  }
+
+  return relief;
+}
+
 function shadeColor(cell: RGB, factor: number): RGB {
   return {
     r: clamp(Math.round(cell.r * factor), 0, 255),
@@ -347,35 +632,52 @@ function shadeColor(cell: RGB, factor: number): RGB {
 }
 
 /**
- * Estimates a clean back-side color for a horizontal body segment (e.g. hair on the head,
- * jacket/shirt on the torso, pants on legs) by sampling the outer-edge / dominant tone of that slice.
- * Prevents eyes, mouth, and front logos from showing up on the back of a 3D character!
+ * Estimates a clean back-side color for a horizontal segment while stepping inward from edges
+ * and rejecting any color close to the detected background color.
  */
 function inferSegmentBackColor(
   pixels: (PixelCell | null)[],
   width: number,
   y: number,
   xStart: number,
-  xEnd: number
+  xEnd: number,
+  detectedBg: RGB | null
 ): RGB {
   const segLen = xEnd - xStart + 1;
-  // Prefer outer edge pixels (where hair/clothing wrap around) over inner center pixels (eyes/mouth)
-  const edgeSpan = Math.max(1, Math.min(3, Math.floor(segLen * 0.28)));
-  const candidates: PixelCell[] = [];
+  const inset = segLen >= 8 ? 2 : segLen >= 4 ? 1 : 0;
+  const innerStart = xStart + inset;
+  const innerEnd = Math.max(innerStart, xEnd - inset);
+  const innerLen = innerEnd - innerStart + 1;
+  const edgeSpan = Math.max(1, Math.min(4, Math.floor(innerLen * 0.28)));
 
+  const rawCandidates: PixelCell[] = [];
   for (let i = 0; i < edgeSpan; i++) {
-    const left = pixels[y * width + (xStart + i)];
-    const right = pixels[y * width + (xEnd - i)];
-    if (left) candidates.push(left);
-    if (right) candidates.push(right);
+    const left = pixels[y * width + (innerStart + i)];
+    const right = pixels[y * width + (innerEnd - i)];
+    if (left) rawCandidates.push(left);
+    if (right) rawCandidates.push(right);
   }
 
-  if (candidates.length === 0) {
+  if (rawCandidates.length === 0) {
     const mid = pixels[y * width + Math.floor((xStart + xEnd) / 2)];
     return mid ?? { r: 120, g: 120, b: 120 };
   }
 
-  // Pick the most representative (medoid) edge color so we don't muddy colors into gray
+  let candidates = rawCandidates;
+  if (detectedBg) {
+    const bgHS = rgbToHueSat(detectedBg.r, detectedBg.g, detectedBg.b);
+    const isSat = bgHS.s > 0.35;
+    const filtered = rawCandidates.filter((c) => {
+      if (colorDistSq(c, detectedBg) < 60 * 60 * 3) return false;
+      if (isSat) {
+        const hs = rgbToHueSat(c.r, c.g, c.b);
+        if (hueDistance(hs.h, bgHS.h) <= 34 && hs.s > 0.26) return false;
+      }
+      return true;
+    });
+    if (filtered.length > 0) candidates = filtered;
+  }
+
   let best = candidates[0];
   let bestScore = Infinity;
   for (let i = 0; i < candidates.length; i++) {
@@ -391,39 +693,182 @@ function inferSegmentBackColor(
   return best;
 }
 
+class DenseVoxelVolume {
+  readonly data: Uint32Array;
+  readonly gridX: number;
+  readonly gridY: number;
+  readonly gridZ: number;
+  readonly ox: number;
+  readonly oy: number;
+  readonly oz: number;
+  readonly strideY: number;
+
+  constructor(minX: number, maxX: number, minY: number, maxY: number, minZ: number, maxZ: number) {
+    this.ox = minX;
+    this.oy = minY;
+    this.oz = minZ;
+    this.gridX = Math.max(1, maxX - minX + 1);
+    this.gridY = Math.max(1, maxY - minY + 1);
+    this.gridZ = Math.max(1, maxZ - minZ + 1);
+    this.strideY = this.gridX * this.gridZ;
+    this.data = new Uint32Array(this.gridX * this.gridY * this.gridZ);
+  }
+
+  set(x: number, y: number, z: number, r: number, g: number, b: number): void {
+    const gx = x - this.ox;
+    const gy = y - this.oy;
+    const gz = z - this.oz;
+    if (gx < 0 || gx >= this.gridX || gy < 0 || gy >= this.gridY || gz < 0 || gz >= this.gridZ) {
+      return;
+    }
+    const idx = gy * this.strideY + gz * this.gridX + gx;
+    if (this.data[idx] === 0) {
+      this.data[idx] = 0x01000000 | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+    }
+  }
+
+  extractSurfaceModel(): VoxelModel {
+    const { data, gridX, gridY, gridZ, ox, oy, oz, strideY } = this;
+    let minGx = gridX;
+    let maxGx = -1;
+    let minGy = gridY;
+    let maxGy = -1;
+    let minGz = gridZ;
+    let maxGz = -1;
+    let totalVoxelCount = 0;
+
+    const rawSurface: Voxel[] = [];
+
+    for (let gy = 0; gy < gridY; gy++) {
+      const yOff = gy * strideY;
+      for (let gz = 0; gz < gridZ; gz++) {
+        const zOff = yOff + gz * gridX;
+        for (let gx = 0; gx < gridX; gx++) {
+          const idx = zOff + gx;
+          const packed = data[idx];
+          if (packed === 0) continue;
+
+          totalVoxelCount++;
+          if (gx < minGx) minGx = gx;
+          if (gx > maxGx) maxGx = gx;
+          if (gy < minGy) minGy = gy;
+          if (gy > maxGy) maxGy = gy;
+          if (gz < minGz) minGz = gz;
+          if (gz > maxGz) maxGz = gz;
+
+          const exposed =
+            gx === 0 ||
+            gx === gridX - 1 ||
+            gy === 0 ||
+            gy === gridY - 1 ||
+            gz === 0 ||
+            gz === gridZ - 1 ||
+            data[idx - 1] === 0 ||
+            data[idx + 1] === 0 ||
+            data[idx - gridX] === 0 ||
+            data[idx + gridX] === 0 ||
+            data[idx - strideY] === 0 ||
+            data[idx + strideY] === 0;
+
+          if (exposed) {
+            rawSurface.push({
+              x: gx + ox,
+              y: gy + oy,
+              z: gz + oz,
+              r: (packed >>> 16) & 255,
+              g: (packed >>> 8) & 255,
+              b: packed & 255,
+            });
+          }
+        }
+      }
+    }
+
+    if (totalVoxelCount === 0 || rawSurface.length === 0) {
+      return {
+        voxels: [],
+        totalVoxelCount: 0,
+        sizeX: 0,
+        sizeY: 0,
+        sizeZ: 0,
+        minX: 0,
+        minY: 0,
+        minZ: 0,
+      };
+    }
+
+    const minX = minGx + ox;
+    const maxX = maxGx + ox;
+    const minY = minGy + oy;
+    const maxY = maxGy + oy;
+    const minZ = minGz + oz;
+    const maxZ = maxGz + oz;
+
+    const shiftX = Math.round((minX + maxX) / 2);
+    const shiftZ = Math.round((minZ + maxZ) / 2);
+
+    for (let i = 0; i < rawSurface.length; i++) {
+      rawSurface[i].x -= shiftX;
+      rawSurface[i].y -= minY;
+      rawSurface[i].z -= shiftZ;
+    }
+
+    return {
+      voxels: rawSurface,
+      totalVoxelCount,
+      sizeX: maxX - minX + 1,
+      sizeY: maxY - minY + 1,
+      sizeZ: maxZ - minZ + 1,
+      minX: minX - shiftX,
+      minY: 0,
+      minZ: minZ - shiftZ,
+    };
+  }
+}
+
 /**
- * Generates a 3D VoxelModel from a front reference image (and optional side view image).
+ * Generates a high-resolution 3D VoxelModel using a flat Uint32Array volume and single-pass surface extraction.
  */
 export function buildVoxelsFromReference(
   front: SampledImage,
   side: SampledImage | null,
+  back: SampledImage | null,
   options: VoxelBuildOptions
 ): VoxelModel {
-  const { width, height, pixels } = front;
-  const maxDepth = clamp(Math.round(options.depth), 1, 24);
-  const voxelMap = new Map<string, Voxel>();
+  const { width, height, pixels, detectedBg } = front;
+  if (width === 0 || height === 0) {
+    return {
+      voxels: [],
+      totalVoxelCount: 0,
+      sizeX: 0,
+      sizeY: 0,
+      sizeZ: 0,
+      minX: 0,
+      minY: 0,
+      minZ: 0,
+    };
+  }
 
-  const put = (x: number, y: number, z: number, rgb: RGB) => {
-    const key = `${x},${y},${z}`;
-    if (!voxelMap.has(key)) {
-      voxelMap.set(key, { x, y, z, r: rgb.r, g: rgb.g, b: rgb.b });
-    }
-  };
-
+  const maxDepth = clamp(Math.round(options.depth), 1, 32);
   const effectiveMode: VoxelMode = options.mode === 'dual-view' && !side ? 'volumetric' : options.mode;
 
   if (effectiveMode === 'volumetric') {
-    /**
-     * TRUE VOLUMETRIC 3D SCULPTING (Per-limb cylindrical/ellipsoidal cross-sections + vertical caps):
-     * Each connected horizontal segment [xStart..xEnd] on row y gets a proportional 3D rounded depth
-     * based on its own width (so head, torso, arms, legs each get genuine round 3D volume!).
-     */
     const distMap = computeInnerDistanceMap(front);
-    const vFactor = clamp(options.volumeFactor, 0.25, 1.5);
+    const seamMap = computeSeamMap(front);
+    const reliefMap = computeLocalReliefMap(front);
+    const vFactor = clamp(options.volumeFactor, 0.3, 1.4);
+    const capRatio = options.shapeStyle === 'chibi-voxel' ? 0.21 : 0.27;
+    const pExp = options.shapeStyle === 'chibi-voxel' ? 2.8 : 2.0;
+    const maxRelief = Math.max(1, Math.round(Math.max(width, height) * 0.035));
+    const zHalfBound = Math.ceil(height * capRatio * vFactor) + maxRelief + 4;
 
-    // Pre-compute raw radius per pixel, then apply light vertical smoothing so necks/shoulders flow cleanly
+    const vol = new DenseVoxelVolume(0, width - 1, 0, height - 1, -zHalfBound, zHalfBound);
+
     const rawHalfZ = new Float32Array(width * height);
-    const backColorGrid: (RGB | null)[] = new Array(width * height).fill(null);
+    const segWidthGrid = new Uint16Array(width * height);
+    const backR = new Uint8Array(width * height);
+    const backG = new Uint8Array(width * height);
+    const backB = new Uint8Array(width * height);
 
     for (let y = 0; y < height; y++) {
       let x = 0;
@@ -439,37 +884,75 @@ export function buildVoxelsFromReference(
         const segWidth = xEnd - xStart + 1;
         const centerX = (xStart + xEnd) / 2;
         const radiusX = Math.max(0.75, segWidth / 2);
-        const backRgb = inferSegmentBackColor(pixels, width, y, xStart, xEnd);
+        const cappedR = Math.min(radiusX, height * capRatio);
+        const backRgb = inferSegmentBackColor(pixels, width, y, xStart, xEnd, detectedBg);
 
         for (let sx = xStart; sx <= xEnd; sx++) {
           const idx = y * width + sx;
-          // Ellipsoidal horizontal cross-section: sqrt(1 - ((x - cx)/rx)^2)
           const normX = clamp((sx - centerX) / (radiusX + 0.35), -0.98, 0.98);
-          const horizCircle = Math.sqrt(Math.max(0.05, 1 - normX * normX)) * radiusX;
-
-          // Smooth cap at top/bottom silhouette boundaries using inner distance map
-          const dEdge = distMap[idx];
-          const verticalCap = Math.sqrt(Math.max(0.5, dEdge * 2.4)) * 1.45;
-
-          // Real 3D half-depth combines horizontal circularity and vertical dome tapering
-          const halfZ = Math.min(horizCircle, verticalCap) * vFactor;
-          rawHalfZ[idx] = Math.max(0.5, halfZ);
-          backColorGrid[idx] = backRgb;
+          const profile = Math.pow(Math.max(0.04, 1 - Math.pow(Math.abs(normX), pExp)), 1 / pExp) * cappedR;
+          const normVert = clamp(distMap[idx] / Math.max(1, cappedR), 0, 1);
+          const verticalCap = Math.sqrt(Math.max(0.05, normVert)) * cappedR * 1.12;
+          rawHalfZ[idx] = Math.max(
+            0.8,
+            Math.min(profile, verticalCap) * vFactor * (1 - 0.22 * seamMap[idx])
+          );
+          segWidthGrid[idx] = segWidth;
+          backR[idx] = backRgb.r;
+          backG[idx] = backRgb.g;
+          backB[idx] = backRgb.b;
         }
       }
     }
 
-    // 1-pass vertical smoothing on rawHalfZ to eliminate jagged step transitions between rows
+    // Vertical smoothing on depth profile (weighted 0.5 / 0.25 / 0.25)
     const smoothHalfZ = new Float32Array(rawHalfZ);
     for (let y = 1; y < height - 1; y++) {
       for (let x = 0; x < width; x++) {
         const idx = y * width + x;
         if (!pixels[idx]) continue;
-        const up = pixels[(y - 1) * width + x] ? rawHalfZ[(y - 1) * width + x] : 0;
-        const dn = pixels[(y + 1) * width + x] ? rawHalfZ[(y + 1) * width + x] : 0;
-        smoothHalfZ[idx] = rawHalfZ[idx] * 0.55 + (up + dn) * 0.225;
+        const up = pixels[idx - width] ? rawHalfZ[idx - width] : 0;
+        const dn = pixels[idx + width] ? rawHalfZ[idx + width] : 0;
+        smoothHalfZ[idx] = rawHalfZ[idx] * 0.5 + (up + dn) * 0.25;
       }
     }
+
+    // Vertical back-color smoothing across matching segment widths (eliminates horizontal back stripes)
+    const smoothBackR = new Uint8Array(backR);
+    const smoothBackG = new Uint8Array(backG);
+    const smoothBackB = new Uint8Array(backB);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (!pixels[idx]) continue;
+        const baseW = segWidthGrid[idx];
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let cnt = 0;
+        for (let dy = -2; dy <= 2; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          const nIdx = ny * width + x;
+          if (!pixels[nIdx]) continue;
+          const nw = segWidthGrid[nIdx];
+          const ratio = nw / Math.max(1, baseW);
+          if (ratio >= 0.7 && ratio <= 1.4) {
+            sr += backR[nIdx];
+            sg += backG[nIdx];
+            sb += backB[nIdx];
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          smoothBackR[idx] = Math.round(sr / cnt);
+          smoothBackG[idx] = Math.round(sg / cnt);
+          smoothBackB[idx] = Math.round(sb / cnt);
+        }
+      }
+    }
+
+    const rStrength = clamp(options.reliefStrength, 0, 1);
 
     for (let y = 0; y < height; y++) {
       const vy = height - 1 - y;
@@ -478,37 +961,67 @@ export function buildVoxelsFromReference(
         const frontCell = pixels[idx];
         if (!frontCell) continue;
 
-        const hz = Math.max(1, Math.round(smoothHalfZ[idx]));
-        const backCell = backColorGrid[idx] ?? frontCell;
+        const reliefDelta = reliefMap[idx] * rStrength * maxRelief;
+        const frontZ = Math.max(1, Math.round(smoothHalfZ[idx] + reliefDelta));
+        const backZ = Math.max(1, Math.round(smoothHalfZ[idx]));
+        const rearCutoff = -Math.max(0, Math.floor(backZ * 0.2));
 
-        for (let z = -hz; z <= hz; z++) {
-          // Front hemisphere shows the reference details; rear hemisphere uses clean back color if enabled
-          const isRear = options.cleanBack && z < -Math.max(0, Math.floor(hz * 0.25));
-          const baseRgb = isRear ? backCell : frontCell;
-          const depthRatio = hz > 0 ? Math.abs(z) / hz : 1;
+        let backSample: PixelCell | null = null;
+        if (back && back.width > 0 && back.height > 0) {
+          const bx = clamp(
+            Math.round(((width - 1 - x) / Math.max(1, width - 1)) * (back.width - 1)),
+            0,
+            back.width - 1
+          );
+          const by = clamp(
+            Math.round((y / Math.max(1, height - 1)) * (back.height - 1)),
+            0,
+            back.height - 1
+          );
+          backSample = back.pixels[by * back.width + bx];
+        }
+
+        for (let z = -backZ; z <= frontZ; z++) {
+          let baseRgb: RGB = frontCell;
+          if (back && z < 0 && backSample) {
+            baseRgb = backSample;
+          } else if (options.cleanBack && z < rearCutoff) {
+            baseRgb = { r: smoothBackR[idx], g: smoothBackG[idx], b: smoothBackB[idx] };
+          }
+
+          const depthRatio = z >= 0 ? z / frontZ : Math.abs(z) / backZ;
           const shade = 1 - (1 - depthRatio) * options.sideShade * 0.7;
-          put(x, vy, z, shadeColor(baseRgb, shade));
+          const c = shadeColor(baseRgb, shade);
+          vol.set(x, vy, z, c.r, c.g, c.b);
         }
       }
     }
-  } else if (effectiveMode === 'dual-view' && side) {
-    // Visual Hull intersection: solid wherever front[x, y] AND side[z, y] are solid
+
+    return vol.extractSurfaceModel();
+  }
+
+  if (effectiveMode === 'dual-view' && side) {
+    const vol = new DenseVoxelVolume(0, width - 1, 0, height - 1, 0, side.width - 1);
     for (let y = 0; y < height; y++) {
       const vy = height - 1 - y;
+      const sy = clamp(Math.round((y / Math.max(1, height - 1)) * (side.height - 1)), 0, side.height - 1);
       for (let x = 0; x < width; x++) {
         const fCell = pixels[y * width + x];
         if (!fCell) continue;
         for (let z = 0; z < side.width; z++) {
-          const sCell = side.pixels[y * side.width + z];
+          const sCell = side.pixels[sy * side.width + z];
           if (!sCell) continue;
           const distFront = Math.abs(z - side.width / 2) / Math.max(1, side.width / 2);
           const distSide = Math.abs(x - width / 2) / Math.max(1, width / 2);
           const col = distFront >= distSide ? fCell : sCell;
-          put(x, vy, z, col);
+          vol.set(x, vy, z, col.r, col.g, col.b);
         }
       }
     }
-  } else if (effectiveMode === 'lathe') {
+    return vol.extractSurfaceModel();
+  }
+
+  if (effectiveMode === 'lathe') {
     let minSolidX = width;
     let maxSolidX = -1;
     for (let y = 0; y < height; y++) {
@@ -520,6 +1033,16 @@ export function buildVoxelsFromReference(
       }
     }
     const centerX = maxSolidX >= minSolidX ? (minSolidX + maxSolidX) / 2 : width / 2;
+    const centerXi = Math.round(centerX);
+    const maxPossibleR = Math.max(1, Math.ceil(width / 2)) + 1;
+    const vol = new DenseVoxelVolume(
+      centerXi - maxPossibleR,
+      centerXi + maxPossibleR,
+      0,
+      height - 1,
+      -maxPossibleR,
+      maxPossibleR
+    );
 
     for (let y = 0; y < height; y++) {
       const vy = height - 1 - y;
@@ -551,13 +1074,19 @@ export function buildVoxelsFromReference(
               }
             }
             if (cell) {
-              put(Math.round(centerX) + dx, vy, dz, cell);
+              vol.set(centerXi + dx, vy, dz, cell.r, cell.g, cell.b);
             }
           }
         }
       }
     }
-  } else if (effectiveMode === 'inflate') {
+    return vol.extractSurfaceModel();
+  }
+
+  const zBound = maxDepth + 2;
+  const vol = new DenseVoxelVolume(0, width - 1, 0, height - 1, -zBound, zBound);
+
+  if (effectiveMode === 'inflate') {
     const distMap = computeInnerDistanceMap(front);
     let maxDist = 1;
     for (let i = 0; i < distMap.length; i++) {
@@ -580,7 +1109,8 @@ export function buildVoxelsFromReference(
         for (let z = -localHalf; z <= localHalf; z++) {
           const isOuter = Math.abs(z) === localHalf;
           const shade = isOuter ? 1 : 1 - options.sideShade * 0.65;
-          put(x, vy, z, shadeColor(cell, shade));
+          const c = shadeColor(cell, shade);
+          vol.set(x, vy, z, c.r, c.g, c.b);
         }
       }
     }
@@ -597,12 +1127,14 @@ export function buildVoxelsFromReference(
           const half = Math.max(0, Math.floor(layers / 2));
           for (let z = -half; z <= half; z++) {
             const shade = Math.abs(z) === half ? 1 : 1 - options.sideShade * 0.5;
-            put(x, vy, z, shadeColor(cell, shade));
+            const c = shadeColor(cell, shade);
+            vol.set(x, vy, z, c.r, c.g, c.b);
           }
         } else {
           for (let z = 0; z < layers; z++) {
             const shade = z === layers - 1 ? 1 : 1 - options.sideShade * (1 - z / layers);
-            put(x, vy, z, shadeColor(cell, shade));
+            const c = shadeColor(cell, shade);
+            vol.set(x, vy, z, c.r, c.g, c.b);
           }
         }
       }
@@ -619,51 +1151,14 @@ export function buildVoxelsFromReference(
         for (let z = zStart; z <= zEnd; z++) {
           const isCap = z === zStart || z === zEnd;
           const shade = isCap ? 1 : 1 - options.sideShade;
-          put(x, vy, z, shadeColor(cell, shade));
+          const c = shadeColor(cell, shade);
+          vol.set(x, vy, z, c.r, c.g, c.b);
         }
       }
     }
   }
 
-  const voxels = Array.from(voxelMap.values());
-  if (voxels.length === 0) {
-    return { voxels: [], sizeX: 0, sizeY: 0, sizeZ: 0, minX: 0, minY: 0, minZ: 0 };
-  }
-
-  let minX = Infinity,
-    maxX = -Infinity,
-    minY = Infinity,
-    maxY = -Infinity,
-    minZ = Infinity,
-    maxZ = -Infinity;
-
-  for (const v of voxels) {
-    if (v.x < minX) minX = v.x;
-    if (v.x > maxX) maxX = v.x;
-    if (v.y < minY) minY = v.y;
-    if (v.y > maxY) maxY = v.y;
-    if (v.z < minZ) minZ = v.z;
-    if (v.z > maxZ) maxZ = v.z;
-  }
-
-  // Re-center X and Z around 0, keep Y resting cleanly at 0 (floor level for game engines!)
-  const cx = (minX + maxX) / 2;
-  const cz = (minZ + maxZ) / 2;
-  for (const v of voxels) {
-    v.x = Math.round(v.x - cx);
-    v.y = v.y - minY;
-    v.z = Math.round(v.z - cz);
-  }
-
-  return {
-    voxels,
-    sizeX: maxX - minX + 1,
-    sizeY: maxY - minY + 1,
-    sizeZ: maxZ - minZ + 1,
-    minX: Math.round(minX - cx),
-    minY: 0,
-    minZ: Math.round(minZ - cz),
-  };
+  return vol.extractSurfaceModel();
 }
 
 interface FaceDef {
@@ -729,71 +1224,120 @@ const VOXEL_FACES: FaceDef[] = [
 ];
 
 /**
- * Builds an optimized Three.js BufferGeometry with hidden-face culling and linear vertex colors.
+ * Builds an optimized Three.js BufferGeometry with O(1) Uint8Array occupancy culling
+ * and explicit Uint32Array index buffer support when vertices exceed 65,535.
  */
 export function buildVoxelGeometry(
   model: VoxelModel,
   voxelScale = 1.0
 ): { geometry: THREE.BufferGeometry; triangleCount: number } {
-  const occupied = new Set<string>();
-  const cullHidden = voxelScale >= 0.995;
+  const voxels = model.voxels;
+  if (voxels.length === 0) {
+    return { geometry: new THREE.BufferGeometry(), triangleCount: 0 };
+  }
 
-  if (cullHidden) {
-    for (const v of model.voxels) {
-      occupied.add(`${v.x},${v.y},${v.z}`);
+  const { sizeX, sizeY, sizeZ, minX, minY, minZ } = model;
+  const cullHidden = voxelScale >= 0.995 && sizeX > 0 && sizeY > 0 && sizeZ > 0;
+  const planeXZ = sizeX * sizeZ;
+  const occupied = cullHidden ? new Uint8Array(sizeX * sizeY * sizeZ) : null;
+
+  if (occupied) {
+    for (let i = 0; i < voxels.length; i++) {
+      const v = voxels[i];
+      const gx = v.x - minX;
+      const gy = v.y - minY;
+      const gz = v.z - minZ;
+      if (gx >= 0 && gx < sizeX && gy >= 0 && gy < sizeY && gz >= 0 && gz < sizeZ) {
+        occupied[gy * planeXZ + gz * sizeX + gx] = 1;
+      }
     }
   }
 
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const colors: number[] = [];
-  const indices: number[] = [];
+  const isOccupied = (x: number, y: number, z: number): boolean => {
+    if (!occupied) return false;
+    const gx = x - minX;
+    const gy = y - minY;
+    const gz = z - minZ;
+    if (gx < 0 || gx >= sizeX || gy < 0 || gy >= sizeY || gz < 0 || gz >= sizeZ) return false;
+    return occupied[gy * planeXZ + gz * sizeX + gx] === 1;
+  };
+
+  // Pass 1: count exposed faces so we can allocate exact typed buffers (zero GC churn)
+  let faceCount = 0;
+  if (occupied) {
+    for (let i = 0; i < voxels.length; i++) {
+      const v = voxels[i];
+      for (let f = 0; f < 6; f++) {
+        const dir = VOXEL_FACES[f].dir;
+        if (!isOccupied(v.x + dir[0], v.y + dir[1], v.z + dir[2])) {
+          faceCount++;
+        }
+      }
+    }
+  } else {
+    faceCount = voxels.length * 6;
+  }
+
+  const vertexCount = faceCount * 4;
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const colors = new Float32Array(vertexCount * 3);
+  const useUint32 = vertexCount > 65535;
+  const indices = useUint32 ? new Uint32Array(faceCount * 6) : new Uint16Array(faceCount * 6);
 
   const tmpColor = new THREE.Color();
   const pad = (1 - voxelScale) / 2;
-  let vertCursor = 0;
+  let vCursor = 0;
+  let iCursor = 0;
 
-  for (const v of model.voxels) {
+  for (let i = 0; i < voxels.length; i++) {
+    const v = voxels[i];
     tmpColor.setRGB(v.r / 255, v.g / 255, v.b / 255, THREE.SRGBColorSpace);
+    const cr = tmpColor.r;
+    const cg = tmpColor.g;
+    const cb = tmpColor.b;
 
-    for (const face of VOXEL_FACES) {
-      if (cullHidden) {
-        const nx = v.x + face.dir[0];
-        const ny = v.y + face.dir[1];
-        const nz = v.z + face.dir[2];
-        if (occupied.has(`${nx},${ny},${nz}`)) continue;
+    for (let f = 0; f < 6; f++) {
+      const face = VOXEL_FACES[f];
+      const dx = face.dir[0];
+      const dy = face.dir[1];
+      const dz = face.dir[2];
+
+      if (occupied && isOccupied(v.x + dx, v.y + dy, v.z + dz)) continue;
+
+      const baseVert = vCursor;
+      for (let c = 0; c < 4; c++) {
+        const corner = face.corners[c];
+        const off = vCursor * 3;
+        positions[off] = v.x - 0.5 + pad + corner[0] * voxelScale;
+        positions[off + 1] = v.y + pad + corner[1] * voxelScale;
+        positions[off + 2] = v.z - 0.5 + pad + corner[2] * voxelScale;
+        normals[off] = dx;
+        normals[off + 1] = dy;
+        normals[off + 2] = dz;
+        colors[off] = cr;
+        colors[off + 1] = cg;
+        colors[off + 2] = cb;
+        vCursor++;
       }
 
-      for (const [cx, cy, cz] of face.corners) {
-        positions.push(
-          v.x - 0.5 + pad + cx * voxelScale,
-          v.y + pad + cy * voxelScale,
-          v.z - 0.5 + pad + cz * voxelScale
-        );
-        normals.push(face.dir[0], face.dir[1], face.dir[2]);
-        colors.push(tmpColor.r, tmpColor.g, tmpColor.b);
-      }
-
-      indices.push(
-        vertCursor,
-        vertCursor + 1,
-        vertCursor + 2,
-        vertCursor,
-        vertCursor + 2,
-        vertCursor + 3
-      );
-      vertCursor += 4;
+      indices[iCursor++] = baseVert;
+      indices[iCursor++] = baseVert + 1;
+      indices[iCursor++] = baseVert + 2;
+      indices[iCursor++] = baseVert;
+      indices[iCursor++] = baseVert + 2;
+      indices[iCursor++] = baseVert + 3;
     }
   }
 
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geometry.setIndex(indices);
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   geometry.computeBoundingSphere();
 
-  return { geometry, triangleCount: indices.length / 3 };
+  return { geometry, triangleCount: faceCount * 2 };
 }
 
 export async function exportVoxelGlb(mesh: THREE.Mesh, filename: string): Promise<void> {
@@ -848,12 +1392,12 @@ export function exportVoxelObj(geometry: THREE.BufferGeometry, filename: string)
 export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void {
   if (model.voxels.length === 0) return;
 
-  let minX = Infinity,
-    maxX = -Infinity,
-    minY = Infinity,
-    maxY = -Infinity,
-    minZ = Infinity,
-    maxZ = -Infinity;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
 
   for (const v of model.voxels) {
     if (v.x < minX) minX = v.x;
