@@ -41,6 +41,8 @@ interface ReferenceViewItem {
   label: string;
   angle: ViewAngle;
   flipX: boolean;
+  offsetX: number;
+  offsetY: number;
   isDemo?: boolean;
 }
 
@@ -49,11 +51,11 @@ const QUICK_RESOLUTIONS = [32, 48, 64, 96, 128];
 const VIEW_ANGLE_OPTIONS: { value: ViewAngle; label: string; short: string }[] = [
   { value: 'front', label: 'Frente (0°)', short: 'Frente' },
   { value: 'front-right', label: '3/4 Der (45°)', short: '3/4 Der' },
-  { value: 'right', label: 'Derecha (90°)', short: 'Derecha' },
+  { value: 'right', label: 'Perfil mirando Izq. (90°)', short: 'Perfil Izq.' },
   { value: 'back-right', label: '3/4 Atrás Der (135°)', short: '3/4 A.Der' },
-  { value: 'back', label: 'Atrás (180°)', short: 'Atrás' },
+  { value: 'back', label: 'Atrás / Espalda (180°)', short: 'Atrás' },
   { value: 'back-left', label: '3/4 Atrás Izq (225°)', short: '3/4 A.Izq' },
-  { value: 'left', label: 'Izquierda (270°)', short: 'Izquierda' },
+  { value: 'left', label: 'Perfil mirando Der. (270°)', short: 'Perfil Der.' },
   { value: 'front-left', label: '3/4 Izq (315°)', short: '3/4 Izq' },
   { value: 'top', label: 'Arriba (Top)', short: 'Arriba' },
   { value: 'bottom', label: 'Abajo (Bottom)', short: 'Abajo' },
@@ -226,6 +228,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       label: 'Preset: Personaje',
       angle: 'front',
       flipX: false,
+      offsetX: 0,
+      offsetY: 0,
       isDemo: true,
     },
   ]);
@@ -237,8 +241,10 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [reliefStrength, setReliefStrength] = useState<number>(0.45);
   const [depth, setDepth] = useState<number>(12);
   const [hullTolerance, setHullTolerance] = useState<number>(1);
-  const [hullRounding, setHullRounding] = useState<number>(0.25);
+  const [hullRounding, setHullRounding] = useState<number>(0.35);
   const [softConsensus, setSoftConsensus] = useState<boolean>(false);
+  const [isolateSubject, setIsolateSubject] = useState<boolean>(true);
+  const [alignBySpine, setAlignBySpine] = useState<boolean>(true);
 
   const [removeBackground, setRemoveBackground] = useState<boolean>(true);
   const [bgTolerance, setBgTolerance] = useState<number>(48);
@@ -276,12 +282,13 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const meshRef = useRef<THREE.Mesh | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
 
-  const { sampledById, detectedBg, voxelModel } = useMemo(() => {
+  const { sampledById, detectedBg, detectedBgKind, voxelModel } = useMemo(() => {
     const sampleOpts = {
       removeBackground,
       bgTolerance: deferredBgTolerance,
       customBgColor,
       globalChromaKey,
+      isolateSubject,
       useStudioPalette,
       studioPalette: activePalette,
     };
@@ -297,6 +304,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       bgTolerance: deferredBgTolerance,
       customBgColor,
       globalChromaKey,
+      isolateSubject,
+      alignBySpine,
       useStudioPalette,
       studioPalette: activePalette,
       cleanBack,
@@ -311,16 +320,22 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
 
     if (mode === 'multi-view' && views.length >= 2) {
       const mvResult = sampleMultiViewSet(
-        views.map((v) => ({ source: v.source, angle: v.angle, flipX: v.flipX })),
+        views.map((v) => ({
+          source: v.source,
+          angle: v.angle,
+          flipX: v.flipX,
+          offsetX: v.offsetX,
+          offsetY: v.offsetY,
+        })),
         deferredResolution,
-        sampleOpts
+        { ...sampleOpts, alignBySpine }
       );
       mvResult.sampledViews.forEach((sv, idx) => {
         map.set(views[idx].id, sv.image);
       });
-      const primaryBg =
-        mvResult.sampledViews.find((sv) => sv.angle === 'front')?.image.detectedBg ??
-        mvResult.sampledViews.find((sv) => sv.image.detectedBg !== null)?.image.detectedBg ??
+      const primarySample =
+        mvResult.sampledViews.find((sv) => sv.angle === 'front')?.image ??
+        mvResult.sampledViews.find((sv) => sv.image.detectedBg !== null)?.image ??
         null;
 
       const model = buildVoxelsFromMultiView(
@@ -332,7 +347,12 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         },
         buildOpts
       );
-      return { sampledById: map, detectedBg: primaryBg, voxelModel: model };
+      return {
+        sampledById: map,
+        detectedBg: primarySample?.detectedBg ?? null,
+        detectedBgKind: primarySample?.bgKind ?? 'none',
+        voxelModel: model,
+      };
     }
 
     // Single-view (or optional front + back) pipeline
@@ -367,6 +387,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     return {
       sampledById: map,
       detectedBg: primarySample?.detectedBg ?? null,
+      detectedBgKind: primarySample?.bgKind ?? 'none',
       voxelModel: model,
     };
   }, [
@@ -380,6 +401,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     deferredHullTolerance,
     deferredHullRounding,
     softConsensus,
+    isolateSubject,
+    alignBySpine,
     removeBackground,
     deferredBgTolerance,
     customBgColor,
@@ -575,6 +598,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             label: name,
             angle,
             flipX: false,
+            offsetX: 0,
+            offsetY: 0,
             isDemo: false,
           };
         });
@@ -608,6 +633,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         label: `Preset: ${label}`,
         angle: 'front',
         flipX: false,
+        offsetX: 0,
+        offsetY: 0,
         isDemo: true,
       },
     ]);
@@ -626,6 +653,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         label: d.label,
         angle: d.angle,
         flipX: false,
+        offsetX: 0,
+        offsetY: 0,
         isDemo: true,
       }))
     );
@@ -634,14 +663,25 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     setHullTolerance(0);
     setHullRounding(0.2);
     setFrameTrigger((t) => t + 1);
-    notify('Demo 4 Vistas cargada (Frente, Derecha, Atrás, Izquierda)');
+    notify('Demo 4 Vistas cargada (Frente, Perfil Izq., Atrás, Perfil Der.)');
   };
 
   const updateViewAngle = (id: string, angle: ViewAngle) => {
-    setViews((prev) => {
-      const next = prev.map((v) => (v.id === id ? { ...v, angle } : v));
-      return next;
-    });
+    setViews((prev) => prev.map((v) => (v.id === id ? { ...v, angle } : v)));
+  };
+
+  const nudgeViewOffset = (id: string, dx: number, dy: number) => {
+    setViews((prev) =>
+      prev.map((v) =>
+        v.id === id
+          ? {
+              ...v,
+              offsetX: dx === 0 && dy === 0 ? 0 : Math.max(-24, Math.min(24, v.offsetX + dx)),
+              offsetY: dx === 0 && dy === 0 ? 0 : Math.max(-24, Math.min(24, v.offsetY + dy)),
+            }
+          : v
+      )
+    );
   };
 
   const toggleViewFlipX = (id: string) => {
@@ -817,6 +857,52 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                     <Trash2 size={12} />
                   </button>
                 </div>
+                {views.length >= 2 && (
+                  <div className="view-nudge-row">
+                    <span>Ajuste:</span>
+                    <button
+                      type="button"
+                      className="view-nudge-btn"
+                      onClick={() => nudgeViewOffset(view.id, -2, 0)}
+                      title="Mover silueta a la izquierda"
+                    >
+                      ←
+                    </button>
+                    <button
+                      type="button"
+                      className="view-nudge-btn"
+                      onClick={() => nudgeViewOffset(view.id, 2, 0)}
+                      title="Mover silueta a la derecha"
+                    >
+                      →
+                    </button>
+                    <button
+                      type="button"
+                      className="view-nudge-btn"
+                      onClick={() => nudgeViewOffset(view.id, 0, 2)}
+                      title="Mover silueta arriba"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="view-nudge-btn"
+                      onClick={() => nudgeViewOffset(view.id, 0, -2)}
+                      title="Mover silueta abajo"
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="view-nudge-btn mono"
+                      onClick={() => nudgeViewOffset(view.id, 0, 0)}
+                      title="Reiniciar ajuste a (0, 0)"
+                      style={{ marginLeft: 'auto' }}
+                    >
+                      {view.offsetX},{view.offsetY}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           ))}
@@ -961,7 +1047,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
               </div>
 
               {views.length >= 4 && (
-                <label className="checkbox-row" style={{ marginBottom: 10 }}>
+                <label className="checkbox-row" style={{ marginBottom: 8 }}>
                   <input
                     type="checkbox"
                     checked={softConsensus}
@@ -970,6 +1056,15 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                   <span>Consenso flexible ({views.length - 1} de {views.length} vistas)</span>
                 </label>
               )}
+
+              <label className="checkbox-row" style={{ marginBottom: 10 }}>
+                <input
+                  type="checkbox"
+                  checked={alignBySpine}
+                  onChange={(e) => setAlignBySpine(e.target.checked)}
+                />
+                <span>Alinear por eje del torso</span>
+              </label>
             </>
           )}
 
@@ -1126,7 +1221,12 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                         <span className="mono">{activeBgHex}</span>
                       </span>
                     ) : (
-                      <span style={{ color: 'var(--text-muted)' }}>Transparente</span>
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        {detectedBgKind === 'checkerboard' ? 'Cuadrícula' : 'Transparente'}
+                      </span>
+                    )}
+                    {detectedBgKind === 'checkerboard' && activeBgHex && (
+                      <span style={{ fontSize: 10, color: 'var(--accent-hover)' }}>(cuadrícula)</span>
                     )}
                   </span>
                   {customBgColor && (
@@ -1166,6 +1266,15 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                 </label>
               </>
             )}
+
+            <label className="checkbox-row" style={{ marginTop: 8 }}>
+              <input
+                type="checkbox"
+                checked={isolateSubject}
+                onChange={(e) => setIsolateSubject(e.target.checked)}
+              />
+              <span>Aislar sujeto principal (limpiar bordes/ruido)</span>
+            </label>
 
             <label className="checkbox-row" style={{ marginTop: 8 }}>
               <input

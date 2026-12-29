@@ -22,6 +22,8 @@ export interface MultiViewInput {
   source: HTMLImageElement | HTMLCanvasElement;
   angle: ViewAngle;
   flipX?: boolean;
+  offsetX?: number;
+  offsetY?: number;
 }
 
 export interface PixelCell {
@@ -36,11 +38,15 @@ export interface SampledImage {
   height: number;
   pixels: (PixelCell | null)[];
   detectedBg: RGB | null;
+  bgKind?: 'none' | 'solid' | 'checkerboard';
+  pivotX?: number;
 }
 
 export interface SampledMultiView {
   angle: ViewAngle;
   flipX: boolean;
+  offsetX: number;
+  offsetY: number;
   image: SampledImage;
 }
 
@@ -84,18 +90,21 @@ export interface VoxelBuildOptions {
   hullTolerance: number; // 0..2 px silhouette dilation for multi-view carving
   hullRounding: number; // 0..1 corner beveling when only orthogonal views exist
   softConsensus: boolean; // allow N-1 matches when >= 4 views are provided
+  isolateSubject: boolean; // remove disconnected dark edge slabs and floating dust
+  alignBySpine: boolean; // align multi-view silhouettes by torso/head spine centroid
 }
 
-interface SampleOptions {
+export interface SampleOptions {
   removeBackground: boolean;
   bgTolerance: number;
   customBgColor: RGB | null;
   globalChromaKey: boolean;
+  isolateSubject: boolean;
   useStudioPalette: boolean;
   studioPalette: string[];
 }
 
-interface CleanedForeground {
+export interface CleanedForeground {
   workRes: number;
   workRgb: Uint8Array;
   fgMask: Uint8Array;
@@ -106,6 +115,7 @@ interface CleanedForeground {
   cropW: number;
   cropH: number;
   detectedBg: RGB | null;
+  bgKind: 'none' | 'solid' | 'checkerboard';
   isEmpty: boolean;
 }
 
@@ -156,18 +166,39 @@ function hueDistance(h1: number, h2: number): number {
   return diff > 180 ? 360 - diff : diff;
 }
 
+type DetectedBg =
+  | { kind: 'none'; colors: [] }
+  | { kind: 'solid'; colors: [RGB] }
+  | { kind: 'checkerboard'; colors: [RGB, RGB] };
+
+function rgbLum(r: number, g: number, b: number): number {
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function rgbChroma(r: number, g: number, b: number): number {
+  return Math.max(r, g, b) - Math.min(r, g, b);
+}
+
 /**
- * Finds the dominant opaque color along the border of the drawn image rectangle.
+ * Inspects the ordered perimeter of the drawn image rectangle:
+ * - Already-transparent cutout PNGs (<55% opaque border) return 'none' so black hair/shoes are untouched.
+ * - Opaque dual-tone alternating neutral borders return 'checkerboard' ([dark, light]).
+ * - Opaque dominant single-color borders return 'solid'.
  */
-function detectBorderBackgroundColor(
+function detectBorderBackground(
   workRgb: Uint8Array,
   fgMask: Uint8Array,
   res: number,
   x0: number,
   y0: number,
   x1: number,
-  y1: number
-): RGB | null {
+  y1: number,
+  customBgColor: RGB | null
+): DetectedBg {
+  if (customBgColor) {
+    return { kind: 'solid', colors: [customBgColor] };
+  }
+
   const samples: RGB[] = [];
   const pushPx = (x: number, y: number) => {
     const idx = y * res + x;
@@ -176,18 +207,23 @@ function detectBorderBackgroundColor(
     }
   };
 
-  for (let x = x0; x <= x1; x++) {
-    pushPx(x, y0);
-    pushPx(x, y1);
+  // Ordered perimeter traversal so we can count alternating checkerboard transitions
+  for (let x = x0; x <= x1; x++) pushPx(x, y0);
+  for (let y = y0 + 1; y <= y1; y++) pushPx(x1, y);
+  if (y1 > y0) {
+    for (let x = x1 - 1; x >= x0; x--) pushPx(x, y1);
   }
-  for (let y = y0 + 1; y < y1; y++) {
-    pushPx(x0, y);
-    pushPx(x1, y);
+  if (x1 > x0) {
+    for (let y = y1 - 1; y > y0; y--) pushPx(x0, y);
   }
 
-  const perimeterCount = Math.max(1, (x1 - x0 + 1) * 2 + Math.max(0, y1 - y0 - 1) * 2);
-  if (samples.length < perimeterCount * 0.35) {
-    return null;
+  const perimeterCount = Math.max(
+    1,
+    (x1 - x0 + 1) * (y1 > y0 ? 2 : 1) + Math.max(0, y1 - y0 - 1) * (x1 > x0 ? 2 : 1)
+  );
+  // Transparent PNG Guard: already-cutout PNGs should never run solid-color bg removal
+  if (samples.length < perimeterCount * 0.55) {
+    return { kind: 'none', colors: [] };
   }
 
   const buckets = new Map<string, { count: number; r: number; g: number; b: number }>();
@@ -204,73 +240,265 @@ function detectBorderBackgroundColor(
     }
   }
 
-  let best: { count: number; r: number; g: number; b: number } | null = null;
-  for (const entry of buckets.values()) {
-    if (!best || entry.count > best.count) best = entry;
+  const sorted = Array.from(buckets.values()).sort((a, b) => b.count - a.count);
+  const b1 = sorted[0];
+  if (!b1) return { kind: 'none', colors: [] };
+
+  const c1: RGB = {
+    r: Math.round(b1.r / b1.count),
+    g: Math.round(b1.g / b1.count),
+    b: Math.round(b1.b / b1.count),
+  };
+
+  const b2 = sorted[1];
+  if (b2) {
+    const c2: RGB = {
+      r: Math.round(b2.r / b2.count),
+      g: Math.round(b2.g / b2.count),
+      b: Math.round(b2.b / b2.count),
+    };
+    const bothNeutral = rgbChroma(c1.r, c1.g, c1.b) <= 26 && rgbChroma(c2.r, c2.g, c2.b) <= 26;
+    const dist = Math.sqrt(colorDistSq(c1, c2));
+    if (
+      bothNeutral &&
+      dist > 25 &&
+      b1.count >= samples.length * 0.18 &&
+      b2.count >= samples.length * 0.18 &&
+      b1.count + b2.count >= samples.length * 0.6
+    ) {
+      const matchTolSq = 32 * 32 * 3;
+      let prevState = 0;
+      let transitions = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        const d1 = colorDistSq(s, c1);
+        const d2 = colorDistSq(s, c2);
+        let state = 0;
+        if (d1 <= d2 && d1 <= matchTolSq) state = 1;
+        else if (d2 < d1 && d2 <= matchTolSq) state = 2;
+        if (state !== 0) {
+          if (prevState !== 0 && prevState !== state) transitions++;
+          prevState = state;
+        }
+      }
+      if (transitions >= 8) {
+        const l1 = rgbLum(c1.r, c1.g, c1.b);
+        const l2 = rgbLum(c2.r, c2.g, c2.b);
+        return l1 <= l2
+          ? { kind: 'checkerboard', colors: [c1, c2] }
+          : { kind: 'checkerboard', colors: [c2, c1] };
+      }
+    }
   }
 
-  if (!best || best.count < samples.length * 0.25) return null;
-  return {
-    r: Math.round(best.r / best.count),
-    g: Math.round(best.g / best.count),
-    b: Math.round(best.b / best.count),
-  };
+  if (b1.count >= samples.length * 0.25) {
+    return { kind: 'solid', colors: [c1] };
+  }
+  return { kind: 'none', colors: [] };
+}
+
+function rectSumSat(sat: Int32Array, stride: number, maxCoord: number, ax: number, ay: number, bx: number, by: number): number {
+  const x0 = Math.max(0, ax);
+  const y0 = Math.max(0, ay);
+  const x1 = Math.min(maxCoord, bx);
+  const y1 = Math.min(maxCoord, by);
+  if (x1 < x0 || y1 < y0) return 0;
+  return sat[(y1 + 1) * stride + (x1 + 1)] - sat[y0 * stride + (x1 + 1)] - sat[(y1 + 1) * stride + x0] + sat[y0 * stride + x0];
 }
 
 /**
- * Stage 1: renders source onto a high-res working canvas, detects/removes solid background,
- * strips 2-pass saturated fringe, despills edge tint, and computes tight foreground bounds.
+ * Connected-component isolation: removes disconnected dark edge cutout slabs
+ * (common artifact from phone background-removers) and floating dust specks.
  */
-function extractCleanedForeground(
-  source: HTMLImageElement | HTMLCanvasElement,
-  resolution: number,
-  options: SampleOptions
-): CleanedForeground {
-  const res = clamp(Math.round(resolution), 12, 128);
-  const workRes = Math.min(384, Math.max(256, res * 4));
+function isolatePrimarySubject(
+  workRgb: Uint8Array,
+  fgMask: Uint8Array,
+  workRes: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): void {
+  const totalWork = workRes * workRes;
+  const labels = new Int32Array(totalWork);
+  const queue = new Int32Array(totalWork);
 
-  const workCanvas = document.createElement('canvas');
-  workCanvas.width = workRes;
-  workCanvas.height = workRes;
-  const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
-    return {
-      workRes,
-      workRgb: new Uint8Array(0),
-      fgMask: new Uint8Array(0),
-      minFx: 0,
-      maxFx: -1,
-      minFy: 0,
-      maxFy: -1,
-      cropW: 0,
-      cropH: 0,
-      detectedBg: null,
-      isEmpty: true,
-    };
+  interface CompInfo {
+    id: number;
+    area: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    borderTouchCount: number;
+    sumX: number;
+    sumSat: number;
+    sumLum: number;
+    sumLumSq: number;
+    isDarkEdgeSlab: boolean;
+    score: number;
   }
 
-  const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
-  const srcH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
-  const workScale = Math.min(workRes / Math.max(1, srcW), workRes / Math.max(1, srcH));
-  const workW = Math.max(1, Math.min(workRes, Math.round(srcW * workScale)));
-  const workH = Math.max(1, Math.min(workRes, Math.round(srcH * workScale)));
-  const workOffX = Math.floor((workRes - workW) / 2);
-  const workOffY = Math.floor((workRes - workH) / 2);
+  const comps: CompInfo[] = [];
+  let nextLabel = 1;
 
-  ctx.imageSmoothingEnabled = srcW > workRes * 1.5 || srcH > workRes * 1.5;
-  ctx.clearRect(0, 0, workRes, workRes);
-  ctx.drawImage(source, workOffX, workOffY, workW, workH);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const startIdx = y * workRes + x;
+      if (fgMask[startIdx] === 0 || labels[startIdx] !== 0) continue;
 
-  const imgData = ctx.getImageData(0, 0, workRes, workRes).data;
+      const id = nextLabel++;
+      let head = 0;
+      let tail = 0;
+      labels[startIdx] = id;
+      queue[tail++] = startIdx;
+
+      let area = 0;
+      let minX = x;
+      let maxX = x;
+      let minY = y;
+      let maxY = y;
+      let borderTouchCount = 0;
+      let sumX = 0;
+      let sumSat = 0;
+      let sumLum = 0;
+      let sumLumSq = 0;
+
+      while (head < tail) {
+        const idx = queue[head++];
+        const cx = idx % workRes;
+        const cy = (idx - cx) / workRes;
+
+        area++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (cx === x0 || cx === x1 || cy === y0 || cy === y1) borderTouchCount++;
+        sumX += cx;
+
+        const r = workRgb[idx * 3];
+        const g = workRgb[idx * 3 + 1];
+        const b = workRgb[idx * 3 + 2];
+        const maxC = Math.max(r, g, b);
+        const minC = Math.min(r, g, b);
+        const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
+        const lum = rgbLum(r, g, b);
+        sumSat += sat;
+        sumLum += lum;
+        sumLumSq += lum * lum;
+
+        if (cx > x0) {
+          const n = idx - 1;
+          if (fgMask[n] === 1 && labels[n] === 0) {
+            labels[n] = id;
+            queue[tail++] = n;
+          }
+        }
+        if (cx < x1) {
+          const n = idx + 1;
+          if (fgMask[n] === 1 && labels[n] === 0) {
+            labels[n] = id;
+            queue[tail++] = n;
+          }
+        }
+        if (cy > y0) {
+          const n = idx - workRes;
+          if (fgMask[n] === 1 && labels[n] === 0) {
+            labels[n] = id;
+            queue[tail++] = n;
+          }
+        }
+        if (cy < y1) {
+          const n = idx + workRes;
+          if (fgMask[n] === 1 && labels[n] === 0) {
+            labels[n] = id;
+            queue[tail++] = n;
+          }
+        }
+      }
+
+      const borderTouchRatio = borderTouchCount / Math.max(1, area);
+      const meanSat = sumSat / area;
+      const meanLum = sumLum / area;
+      const lumStd = Math.sqrt(Math.max(0, sumLumSq / area - meanLum * meanLum));
+      const normCx = (sumX / area - x0) / Math.max(1, x1 - x0);
+      const touchesLeftOrRightEdge =
+        (minX <= x0 + 1 || maxX >= x1 - 1) && maxY - minY >= (y1 - y0) * 0.35;
+      const isDarkEdgeSlab =
+        (borderTouchRatio >= 0.04 || touchesLeftOrRightEdge) && meanSat < 0.06 && meanLum < 62;
+
+      const score =
+        area *
+        (1 + 3.5 * meanSat + 0.015 * lumStd) *
+        (1.25 - 0.55 * Math.abs(normCx - 0.5)) *
+        (isDarkEdgeSlab ? 0.01 : 1.0);
+
+      comps.push({
+        id,
+        area,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        borderTouchCount,
+        sumX,
+        sumSat,
+        sumLum,
+        sumLumSq,
+        isDarkEdgeSlab,
+        score,
+      });
+    }
+  }
+
+  if (comps.length === 0) return;
+
+  let best = comps[0];
+  for (let i = 1; i < comps.length; i++) {
+    if (comps[i].score > best.score) best = comps[i];
+  }
+
+  const keep = new Uint8Array(nextLabel);
+  const keepThreshold = Math.max(25, best.area * 0.08);
+  for (const c of comps) {
+    if (c.id === best.id || (c.area >= keepThreshold && !c.isDarkEdgeSlab)) {
+      keep[c.id] = 1;
+    }
+  }
+
+  for (let y = y0; y <= y1; y++) {
+    const rowOff = y * workRes;
+    for (let x = x0; x <= x1; x++) {
+      const idx = rowOff + x;
+      if (fgMask[idx] === 1 && keep[labels[idx]] === 0) {
+        fgMask[idx] = 0;
+      }
+    }
+  }
+}
+
+/**
+ * Pure RGBA foreground cleaner (usable both in browser Canvas and Node tests).
+ */
+export function extractCleanedForegroundFromRgba(
+  rgba: Uint8ClampedArray | Uint8Array,
+  workRes: number,
+  workW: number,
+  workH: number,
+  workOffX: number,
+  workOffY: number,
+  options: SampleOptions
+): CleanedForeground {
   const totalWork = workRes * workRes;
   const workRgb = new Uint8Array(totalWork * 3);
   const fgMask = new Uint8Array(totalWork);
 
   for (let i = 0; i < totalWork; i++) {
-    const a = imgData[i * 4 + 3];
-    workRgb[i * 3] = imgData[i * 4];
-    workRgb[i * 3 + 1] = imgData[i * 4 + 1];
-    workRgb[i * 3 + 2] = imgData[i * 4 + 2];
+    const a = rgba[i * 4 + 3];
+    workRgb[i * 3] = rgba[i * 4];
+    workRgb[i * 3 + 1] = rgba[i * 4 + 1];
+    workRgb[i * 3 + 2] = rgba[i * 4 + 2];
     fgMask[i] = a >= 96 ? 1 : 0;
   }
 
@@ -279,19 +507,155 @@ function extractCleanedForeground(
   const x1 = Math.min(workRes - 1, workOffX + workW - 1);
   const y1 = Math.min(workRes - 1, workOffY + workH - 1);
 
-  const detectedBg =
-    options.customBgColor ?? detectBorderBackgroundColor(workRgb, fgMask, workRes, x0, y0, x1, y1);
+  const detected = detectBorderBackground(
+    workRgb,
+    fgMask,
+    workRes,
+    x0,
+    y0,
+    x1,
+    y1,
+    options.customBgColor
+  );
+  const detectedBg: RGB | null = detected.kind === 'none' ? null : detected.colors[0];
 
-  if (options.removeBackground && detectedBg) {
+  if (options.removeBackground && detected.kind === 'checkerboard') {
+    const [bgDark, bgLight] = detected.colors;
+    const stride = workRes + 1;
+    const satDark = new Int32Array(stride * stride);
+    const satLight = new Int32Array(stride * stride);
+    const darkTolSq = 22 * 22 * 3;
+    const lightSatTolSq = 22 * 22 * 3;
+
+    for (let y = 0; y < workRes; y++) {
+      let rowDark = 0;
+      let rowLight = 0;
+      const curRowOff = (y + 1) * stride;
+      const prevRowOff = y * stride;
+      for (let x = 0; x < workRes; x++) {
+        const idx = y * workRes + x;
+        if (fgMask[idx] === 1) {
+          const r = workRgb[idx * 3];
+          const g = workRgb[idx * 3 + 1];
+          const b = workRgb[idx * 3 + 2];
+          if (rgbChroma(r, g, b) <= 22) {
+            const p = { r, g, b };
+            if (colorDistSq(p, bgDark) <= darkTolSq) rowDark++;
+            if (colorDistSq(p, bgLight) <= lightSatTolSq) rowLight++;
+          }
+        }
+        satDark[curRowOff + x + 1] = satDark[prevRowOff + x + 1] + rowDark;
+        satLight[curRowOff + x + 1] = satLight[prevRowOff + x + 1] + rowLight;
+      }
+    }
+
+    const lumDark = rgbLum(bgDark.r, bgDark.g, bgDark.b);
+    const lumLight = rgbLum(bgLight.r, bgLight.g, bgLight.b);
+    const lumMin = lumDark - 18;
+    const lumMax = lumLight + 18;
+    const lightDirectTol = Math.max(28, options.bgTolerance * 0.7);
+    const lightDirectTolSq = lightDirectTol * lightDirectTol * 3;
+    const R = 8;
+
+    const isCheckerBgIdx = (idx: number): boolean => {
+      if (fgMask[idx] === 0) return false;
+      const r = workRgb[idx * 3];
+      const g = workRgb[idx * 3 + 1];
+      const b = workRgb[idx * 3 + 2];
+      if (rgbChroma(r, g, b) > 26) return false;
+      const lum = rgbLum(r, g, b);
+      if (lum < lumMin || lum > lumMax) return false;
+      if (colorDistSq({ r, g, b }, bgLight) <= lightDirectTolSq) return true;
+      const x = idx % workRes;
+      const y = (idx - x) / workRes;
+      const dCnt = rectSumSat(satDark, stride, workRes - 1, x - R, y - R, x + R, y + R);
+      const lCnt = rectSumSat(satLight, stride, workRes - 1, x - R, y - R, x + R, y + R);
+      return dCnt >= 8 && lCnt >= 14;
+    };
+
+    if (options.globalChromaKey) {
+      for (let i = 0; i < totalWork; i++) {
+        if (isCheckerBgIdx(i)) fgMask[i] = 0;
+      }
+    } else {
+      const visited = new Uint8Array(totalWork);
+      const queue = new Int32Array(totalWork);
+      let head = 0;
+      let tail = 0;
+
+      const enqueue = (x: number, y: number) => {
+        if (x < x0 || x > x1 || y < y0 || y > y1) return;
+        const idx = y * workRes + x;
+        if (!visited[idx] && isCheckerBgIdx(idx)) {
+          visited[idx] = 1;
+          queue[tail++] = idx;
+        }
+      };
+
+      for (let x = x0; x <= x1; x++) {
+        enqueue(x, y0);
+        enqueue(x, y1);
+      }
+      for (let y = y0; y <= y1; y++) {
+        enqueue(x0, y);
+        enqueue(x1, y);
+      }
+
+      while (head < tail) {
+        const idx = queue[head++];
+        fgMask[idx] = 0;
+        const x = idx % workRes;
+        const y = (idx - x) / workRes;
+        enqueue(x - 1, y);
+        enqueue(x + 1, y);
+        enqueue(x, y - 1);
+        enqueue(x, y + 1);
+      }
+    }
+
+    // 1 clean edge pass stripping only neutral pixels close to bgLight (never eats dark hair/shoes)
+    const edgeLightTolSq = 34 * 34 * 3;
+    const toStrip: number[] = [];
+    for (let y = y0; y <= y1; y++) {
+      const rowOff = y * workRes;
+      for (let x = x0; x <= x1; x++) {
+        const idx = rowOff + x;
+        if (fgMask[idx] === 0) continue;
+        const touchesEmpty =
+          (x > 0 && fgMask[idx - 1] === 0) ||
+          (x < workRes - 1 && fgMask[idx + 1] === 0) ||
+          (y > 0 && fgMask[idx - workRes] === 0) ||
+          (y < workRes - 1 && fgMask[idx + workRes] === 0);
+        if (!touchesEmpty) continue;
+
+        const r = workRgb[idx * 3];
+        const g = workRgb[idx * 3 + 1];
+        const b = workRgb[idx * 3 + 2];
+        const chroma = rgbChroma(r, g, b);
+        const lum = rgbLum(r, g, b);
+        if (
+          chroma <= 22 &&
+          (colorDistSq({ r, g, b }, bgLight) <= edgeLightTolSq ||
+            (chroma <= 18 && lum > lumDark + 18 && lum < lumLight + 18))
+        ) {
+          toStrip.push(idx);
+        }
+      }
+    }
+    for (let i = 0; i < toStrip.length; i++) {
+      fgMask[toStrip[i]] = 0;
+    }
+  } else if (options.removeBackground && detected.kind === 'solid') {
+    const solidBg = detected.colors[0];
     const tolSq = options.bgTolerance * options.bgTolerance * 3;
-    const bgHS = rgbToHueSat(detectedBg.r, detectedBg.g, detectedBg.b);
+    const bgHS = rgbToHueSat(solidBg.r, solidBg.g, solidBg.b);
     const isSaturatedBg = bgHS.s > 0.35;
 
     const matchesBgIdx = (idx: number): boolean => {
       if (fgMask[idx] === 0) return false;
-      const dr = workRgb[idx * 3] - detectedBg.r;
-      const dg = workRgb[idx * 3 + 1] - detectedBg.g;
-      const db = workRgb[idx * 3 + 2] - detectedBg.b;
+      const dr = workRgb[idx * 3] - solidBg.r;
+      const dg = workRgb[idx * 3 + 1] - solidBg.g;
+      const db = workRgb[idx * 3 + 2] - solidBg.b;
       return dr * dr + dg * dg + db * db <= tolSq;
     };
 
@@ -359,9 +723,9 @@ function extractCleanedForeground(
           const r = workRgb[idx * 3];
           const g = workRgb[idx * 3 + 1];
           const b = workRgb[idx * 3 + 2];
-          const dr = r - detectedBg.r;
-          const dg = g - detectedBg.g;
-          const db = b - detectedBg.b;
+          const dr = r - solidBg.r;
+          const dg = g - solidBg.g;
+          const db = b - solidBg.b;
           let strip = dr * dr + dg * dg + db * db <= fringeTolSq;
 
           if (!strip && isSaturatedBg) {
@@ -451,6 +815,10 @@ function extractCleanedForeground(
     }
   }
 
+  if (options.isolateSubject) {
+    isolatePrimarySubject(workRgb, fgMask, workRes, x0, y0, x1, y1);
+  }
+
   let minFx = workRes;
   let maxFx = -1;
   let minFy = workRes;
@@ -480,6 +848,7 @@ function extractCleanedForeground(
       cropW: 0,
       cropH: 0,
       detectedBg,
+      bgKind: detected.kind,
       isEmpty: true,
     };
   }
@@ -495,15 +864,65 @@ function extractCleanedForeground(
     cropW: maxFx - minFx + 1,
     cropH: maxFy - minFy + 1,
     detectedBg,
+    bgKind: detected.kind,
     isEmpty: false,
   };
 }
 
 /**
+ * Stage 1 (Browser): renders source onto a high-res working canvas and runs extractCleanedForegroundFromRgba.
+ */
+function extractCleanedForeground(
+  source: HTMLImageElement | HTMLCanvasElement,
+  resolution: number,
+  options: SampleOptions
+): CleanedForeground {
+  const res = clamp(Math.round(resolution), 12, 128);
+  const workRes = Math.min(384, Math.max(256, res * 4));
+
+  const workCanvas = document.createElement('canvas');
+  workCanvas.width = workRes;
+  workCanvas.height = workRes;
+  const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    return {
+      workRes,
+      workRgb: new Uint8Array(0),
+      fgMask: new Uint8Array(0),
+      minFx: 0,
+      maxFx: -1,
+      minFy: 0,
+      maxFy: -1,
+      cropW: 0,
+      cropH: 0,
+      detectedBg: null,
+      bgKind: 'none',
+      isEmpty: true,
+    };
+  }
+
+  const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
+  const srcH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
+  const workScale = Math.min(workRes / Math.max(1, srcW), workRes / Math.max(1, srcH));
+  const workW = Math.max(1, Math.min(workRes, Math.round(srcW * workScale)));
+  const workH = Math.max(1, Math.min(workRes, Math.round(srcH * workScale)));
+  const workOffX = Math.floor((workRes - workW) / 2);
+  const workOffY = Math.floor((workRes - workH) / 2);
+
+  ctx.imageSmoothingEnabled = srcW > workRes * 1.5 || srcH > workRes * 1.5;
+  ctx.clearRect(0, 0, workRes, workRes);
+  ctx.drawImage(source, workOffX, workOffY, workW, workH);
+
+  const imgData = ctx.getImageData(0, 0, workRes, workRes).data;
+  return extractCleanedForegroundFromRgba(imgData, workRes, workW, workH, workOffX, workOffY, options);
+}
+
+/**
  * Stage 2: pure-foreground area downsampling into an exact dstW x dstH matrix
  * (optionally centered inside a larger canvasW x canvasH frame for single-view mode).
+ * Computes spine pivotX (median horizontal midpoint across upper-middle body rows).
  */
-function downsampleCroppedForeground(
+export function downsampleCroppedForeground(
   fg: CleanedForeground,
   dstW: number,
   dstH: number,
@@ -520,7 +939,14 @@ function downsampleCroppedForeground(
   const raw: (PixelCell | null)[] = new Array(outW * outH).fill(null);
 
   if (fg.isEmpty) {
-    return { width: outW, height: outH, pixels: raw, detectedBg: fg.detectedBg };
+    return {
+      width: outW,
+      height: outH,
+      pixels: raw,
+      detectedBg: fg.detectedBg,
+      bgKind: fg.bgKind,
+      pivotX: (outW - 1) / 2,
+    };
   }
 
   const drawW = Math.max(1, Math.min(outW, Math.round(dstW)));
@@ -581,7 +1007,29 @@ function downsampleCroppedForeground(
     }
   }
 
-  return { width: outW, height: outH, pixels: raw, detectedBg: fg.detectedBg };
+  // Spine centroid: median horizontal midpoint across upper-middle body rows (12%..62%)
+  // avoids asymmetric hanging props/aprons at the bottom shifting the character axis.
+  const yStart = Math.floor(outH * 0.12);
+  const yEnd = Math.min(outH - 1, Math.floor(outH * 0.62));
+  const midpoints: number[] = [];
+  for (let y = yStart; y <= yEnd; y++) {
+    let rowMin = -1;
+    let rowMax = -1;
+    const rowOff = y * outW;
+    for (let x = 0; x < outW; x++) {
+      if (raw[rowOff + x]) {
+        if (rowMin === -1) rowMin = x;
+        rowMax = x;
+      }
+    }
+    if (rowMin !== -1) {
+      midpoints.push((rowMin + rowMax) / 2);
+    }
+  }
+  midpoints.sort((a, b) => a - b);
+  const pivotX = midpoints.length > 0 ? midpoints[Math.floor(midpoints.length / 2)] : (outW - 1) / 2;
+
+  return { width: outW, height: outH, pixels: raw, detectedBg: fg.detectedBg, bgKind: fg.bgKind, pivotX };
 }
 
 /**
@@ -665,7 +1113,7 @@ function getViewCameraBasis(angle: ViewAngle): CameraBasis {
 export function sampleMultiViewSet(
   views: MultiViewInput[],
   resolution: number,
-  options: SampleOptions
+  options: SampleOptions & { alignBySpine?: boolean }
 ): {
   sampledViews: SampledMultiView[];
   sharedHeight: number;
@@ -695,10 +1143,10 @@ export function sampleMultiViewSet(
   const sharedHeight = horizontal.length > 0 ? Math.max(8, Math.round(res / maxAspect)) : res;
 
   const horizontalSampled = new Map<number, SampledImage>();
-  let frontCandidates: number[] = [];
-  let sideCandidates: number[] = [];
-  let diagCandidates: number[] = [];
-  let allHorizWidths: number[] = [];
+  const frontCandidates: number[] = [];
+  const sideCandidates: number[] = [];
+  const diagCandidates: number[] = [];
+  const allHorizWidths: number[] = [];
 
   for (let i = 0; i < extracted.length; i++) {
     const item = extracted[i];
@@ -713,13 +1161,20 @@ export function sampleMultiViewSet(
     horizontalSampled.set(i, img);
 
     if (!item.fg.isEmpty) {
-      allHorizWidths.push(drawW);
+      const effectiveW =
+        options.alignBySpine && img.pivotX !== undefined
+          ? Math.max(
+              drawW,
+              Math.ceil(Math.max(img.pivotX, drawW - 1 - img.pivotX) * 2) + 1
+            )
+          : drawW;
+      allHorizWidths.push(effectiveW);
       const yaw = getViewYaw(item.input.angle) ?? 0;
       const absCos = Math.abs(Math.cos(yaw));
       const absSin = Math.abs(Math.sin(yaw));
-      if (absCos >= 0.7) frontCandidates.push(drawW);
-      if (absSin >= 0.7) sideCandidates.push(drawW);
-      if (absCos < 0.7 && absSin < 0.7) diagCandidates.push(drawW);
+      if (absCos >= 0.7) frontCandidates.push(effectiveW);
+      if (absSin >= 0.7) sideCandidates.push(effectiveW);
+      if (absCos < 0.7 && absSin < 0.7) diagCandidates.push(effectiveW);
     }
   }
 
@@ -757,6 +1212,8 @@ export function sampleMultiViewSet(
       return {
         angle: item.input.angle,
         flipX: Boolean(item.input.flipX),
+        offsetX: item.input.offsetX ?? 0,
+        offsetY: item.input.offsetY ?? 0,
         image: horizImg,
       };
     }
@@ -768,6 +1225,8 @@ export function sampleMultiViewSet(
     return {
       angle: item.input.angle,
       flipX: Boolean(item.input.flipX),
+      offsetX: item.input.offsetX ?? 0,
+      offsetY: item.input.offsetY ?? 0,
       image: vertImg,
     };
   });
@@ -1492,13 +1951,18 @@ export function buildVoxelsFromMultiView(
 
   const preparedViews = ordered.map((v) => {
     const basis = getViewCameraBasis(v.angle);
+    const centerU =
+      (options.alignBySpine && v.image.pivotX !== undefined ? v.image.pivotX : (v.image.width - 1) / 2) -
+      (v.offsetX ?? 0);
     return {
       angle: v.angle,
       image: v.image,
       w: v.image.width,
       h: v.image.height,
-      halfW: (v.image.width - 1) / 2,
+      centerU,
       halfH: (v.image.height - 1) / 2,
+      offX: v.offsetX ?? 0,
+      offY: v.offsetY ?? 0,
       basis,
       silMask: buildDilatedMask(v.image, options.hullTolerance),
     };
@@ -1532,14 +1996,14 @@ export function buildVoxelsFromMultiView(
 
           if (pv.basis.kind === 'horizontal') {
             const u = vx * pv.basis.uAxis[0] + vz * pv.basis.uAxis[2];
-            px = Math.round(u + pv.halfW);
-            py = pyHoriz;
+            px = Math.round(u + pv.centerU);
+            py = pyHoriz - pv.offY;
           } else if (pv.basis.kind === 'top') {
-            px = Math.round(vx + pv.halfW);
-            py = Math.round(vz + pv.halfH);
+            px = Math.round(vx + pv.centerU);
+            py = Math.round(vz + pv.halfH - pv.offY);
           } else {
-            px = Math.round(vx + pv.halfW);
-            py = Math.round(-vz + pv.halfH);
+            px = Math.round(vx + pv.centerU);
+            py = Math.round(-vz + pv.halfH - pv.offY);
           }
 
           const hit =
@@ -1764,14 +2228,14 @@ export function buildVoxelsFromMultiView(
       let px = 0;
       let py = 0;
       if (pv.basis.kind === 'horizontal') {
-        px = Math.round(s.vx * pv.basis.uAxis[0] + s.vz * pv.basis.uAxis[2] + pv.halfW);
-        py = pyHoriz;
+        px = Math.round(s.vx * pv.basis.uAxis[0] + s.vz * pv.basis.uAxis[2] + pv.centerU);
+        py = pyHoriz - pv.offY;
       } else if (pv.basis.kind === 'top') {
-        px = Math.round(s.vx + pv.halfW);
-        py = Math.round(s.vz + pv.halfH);
+        px = Math.round(s.vx + pv.centerU);
+        py = Math.round(s.vz + pv.halfH - pv.offY);
       } else {
-        px = Math.round(s.vx + pv.halfW);
-        py = Math.round(-s.vz + pv.halfH);
+        px = Math.round(s.vx + pv.centerU);
+        py = Math.round(-s.vz + pv.halfH - pv.offY);
       }
 
       if (px >= 0 && px < pv.w && py >= 0 && py < pv.h) {
@@ -1829,14 +2293,14 @@ export function buildVoxelsFromMultiView(
       let px = 0;
       let py = 0;
       if (pv.basis.kind === 'horizontal') {
-        px = Math.round(s.vx * pv.basis.uAxis[0] + s.vz * pv.basis.uAxis[2] + pv.halfW);
-        py = pyHoriz;
+        px = Math.round(s.vx * pv.basis.uAxis[0] + s.vz * pv.basis.uAxis[2] + pv.centerU);
+        py = pyHoriz - pv.offY;
       } else if (pv.basis.kind === 'top') {
-        px = Math.round(s.vx + pv.halfW);
-        py = Math.round(s.vz + pv.halfH);
+        px = Math.round(s.vx + pv.centerU);
+        py = Math.round(s.vz + pv.halfH - pv.offY);
       } else {
-        px = Math.round(s.vx + pv.halfW);
-        py = Math.round(-s.vz + pv.halfH);
+        px = Math.round(s.vx + pv.centerU);
+        py = Math.round(-s.vz + pv.halfH - pv.offY);
       }
 
       const color = sampleNearestColor(pv.image, px, py);
@@ -1850,7 +2314,14 @@ export function buildVoxelsFromMultiView(
         px >= 0 && px < pv.w && py >= 0 && py < pv.h ? zBuffers[k][py * pv.w + px] : -Infinity;
       const visible = depth >= zFront - 2.2;
 
-      const score = visible && dot > 0.05 ? 10 + dot : dot > 0 ? dot : -1 + dot;
+      const score =
+        visible && dot > 0.08
+          ? 20 + dot
+          : visible && dot >= -0.15
+            ? 10 + dot
+            : dot > 0
+              ? 2 + dot
+              : dot;
       if (score > bestScore) {
         bestScore = score;
         bestColor = color;
