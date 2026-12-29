@@ -480,6 +480,75 @@ button {
   font-family: var(--font-mono);
 }
 
+/* Voxel 3D Forge */
+.dropzone-box {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-canvas);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.dropzone-box:hover,
+.dropzone-box.dragging {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-row input {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+.voxel-viewport-shell {
+  position: relative;
+  width: 100%;
+  height: 520px;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: radial-gradient(circle at 50% 35%, #23293f 0%, #11141e 72%, #0c0e15 100%);
+}
+
+.voxel-viewport-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.voxel-stats-bar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 10px;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 17, 23, 0.78);
+  border: 1px solid rgba(61, 70, 96, 0.6);
+  font-size: 11px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
 @media (max-width: 1180px) {
   .tool-workspace-grid {
     grid-template-columns: 1fr;

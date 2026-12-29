@@ -11,7 +11,13 @@ Suite web modular creada con **Vite + React + TypeScript** para apoyar el desarr
    - Animación por frames con vista previa en vivo (FPS ajustables).
    - Exportación a **PNG escalado (1×–8×)**, **Spritesheet PNG** y **Atlas JSON**.
 
-2. **Forja de Paletas y Armonías** (`src/tools/palette-forge/`)
+2. **Forja Pixel Art 3D (Voxelizador)** (`src/tools/voxel-forge/`)
+   - Convierte imágenes de referencia (PNG, JPG, WebP) en modelos voxel 3D en tiempo real.
+   - 5 modos de esculpido 3D: **Volumen Orgánico (Inflado)**, **Extrusión Plana**, **Relieve por Luminancia**, **Revolución 360°** y **Frente + Perfil (Visual Hull 2 vistas)**.
+   - Eliminación automática de fondo sólido, cuantización opcional a la paleta activa del estudio y malla optimizada sin caras ocultas.
+   - Visor 3D interactivo (Three.js) y exportación a **`.GLB` (Godot / Unity / Blender)**, **`.VOX` (MagicaVoxel)**, **`.OBJ`** y **render PNG transparente**.
+
+3. **Forja de Paletas y Armonías** (`src/tools/palette-forge/`)
    - Armonías clásicas (análoga, complementaria, tríada, tétrada, monocromática) y **rampa Hue-Shift para pixel art**.
    - Bloqueo individual de colores, orden por luminancia y presets integrados.
    - Sincronización en un clic con el resto de herramientas del estudio.

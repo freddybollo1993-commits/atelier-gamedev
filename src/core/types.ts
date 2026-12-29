@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react';
 
-export type ToolCategory = '2d' | 'color' | 'procedural';
+export type ToolCategory = '2d' | 'color' | 'procedural' | '3d';
 
 export interface PalettePreset {
   id: string;

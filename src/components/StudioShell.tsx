@@ -1,4 +1,4 @@
-import { Gamepad2, Grid3x3, Layers, Palette } from 'lucide-react';
+import { Box, Gamepad2, Grid3x3, Layers, Palette } from 'lucide-react';
 import type { ArtToolDefinition } from '../core/types';
 import { DEFAULT_PALETTES } from '../core/defaultPalettes';
 
@@ -15,6 +15,7 @@ interface StudioShellProps {
 
 function ToolIcon({ category }: { category: ArtToolDefinition['category'] }) {
   if (category === '2d') return <Grid3x3 size={17} />;
+  if (category === '3d') return <Box size={17} />;
   if (category === 'color') return <Palette size={17} />;
   return <Layers size={17} />;
 }

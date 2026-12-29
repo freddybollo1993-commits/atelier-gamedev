@@ -1,0 +1,800 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  Box,
+  Camera,
+  Download,
+  Grid3x3,
+  ImagePlus,
+  RotateCcw,
+  RotateCw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type { StudioContextProps } from '../../core/types';
+import { downloadCanvasPng } from '../../core/export';
+import {
+  buildVoxelGeometry,
+  buildVoxelsFromReference,
+  createDemoReferenceCanvas,
+  exportVoxelGlb,
+  exportVoxelMagicaVox,
+  exportVoxelObj,
+  sampleImageToPixelMatrix,
+  type DemoPresetId,
+  type SampledImage,
+  type VoxelMode,
+} from '../../core/voxelizer';
+
+const MODE_LABELS: Record<VoxelMode, { title: string; hint: string }> = {
+  inflate: {
+    title: 'Volumen Orgánico (Inflado)',
+    hint: 'Redondea el interior según la silueta para personajes, criaturas e ítems.',
+  },
+  extrude: {
+    title: 'Extrusión Plana (Bloque 3D)',
+    hint: 'Grosor uniforme estilo espada, escudo, moneda o ícono retro 3D.',
+  },
+  relief: {
+    title: 'Relieve por Luminancia',
+    hint: 'Usa las luces y sombras de la referencia para esculpir profundidad.',
+  },
+  lathe: {
+    title: 'Revolución 360° (Cilíndrico)',
+    hint: 'Gira la silueta 360° — ideal para pociones, copas, barriles o torres.',
+  },
+  'dual-view': {
+    title: 'Frente + Perfil (2 Vistas)',
+    hint: 'Combina una imagen frontal y otra lateral para esculpir el volumen real.',
+  },
+};
+
+function drawSampledPreview(canvas: HTMLCanvasElement, sampled: SampledImage): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const { width, height, pixels } = sampled;
+  const cellW = canvas.width / width;
+  const cellH = canvas.height / height;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const c = pixels[y * width + x];
+      if (c) {
+        ctx.fillStyle = `rgb(${c.r}, ${c.g}, ${c.b})`;
+        ctx.fillRect(Math.floor(x * cellW), Math.floor(y * cellH), Math.ceil(cellW), Math.ceil(cellH));
+      }
+    }
+  }
+}
+
+export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
+  const [frontSource, setFrontSource] = useState<HTMLImageElement | HTMLCanvasElement>(() =>
+    createDemoReferenceCanvas('potion')
+  );
+  const [frontLabel, setFrontLabel] = useState<string>('Preset: Poción Mágica');
+  const [sideSource, setSideSource] = useState<HTMLImageElement | HTMLCanvasElement | null>(null);
+  const [sideLabel, setSideLabel] = useState<string>('');
+
+  const [mode, setMode] = useState<VoxelMode>('inflate');
+  const [resolution, setResolution] = useState<number>(20);
+  const [depth, setDepth] = useState<number>(8);
+  const [removeBackground, setRemoveBackground] = useState<boolean>(true);
+  const [bgTolerance, setBgTolerance] = useState<number>(36);
+  const [useStudioPalette, setUseStudioPalette] = useState<boolean>(false);
+  const [mirrorBack, setMirrorBack] = useState<boolean>(true);
+  const [sideShade, setSideShade] = useState<number>(0.12);
+
+  const [voxelScale, setVoxelScale] = useState<number>(1.0);
+  const [roughness, setRoughness] = useState<number>(0.65);
+  const [autoRotate, setAutoRotate] = useState<boolean>(true);
+  const [showFloorGrid, setShowFloorGrid] = useState<boolean>(true);
+  const [wireframe, setWireframe] = useState<boolean>(false);
+  const [isDraggingFront, setIsDraggingFront] = useState<boolean>(false);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const frontPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const sidePreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const frontInputRef = useRef<HTMLInputElement | null>(null);
+  const sideInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Three.js persistent refs
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const meshRef = useRef<THREE.Mesh | null>(null);
+  const gridRef = useRef<THREE.GridHelper | null>(null);
+
+  // Sample images & build voxel model
+  const { sampledFront, sampledSide, voxelModel } = useMemo(() => {
+    const sFront = sampleImageToPixelMatrix(frontSource, resolution, {
+      removeBackground,
+      bgTolerance,
+      useStudioPalette,
+      studioPalette: activePalette,
+    });
+    const sSide = sideSource
+      ? sampleImageToPixelMatrix(sideSource, resolution, {
+          removeBackground,
+          bgTolerance,
+          useStudioPalette,
+          studioPalette: activePalette,
+        })
+      : null;
+
+    const model = buildVoxelsFromReference(sFront, sSide, {
+      resolution,
+      depth,
+      mode,
+      removeBackground,
+      bgTolerance,
+      useStudioPalette,
+      studioPalette: activePalette,
+      mirrorBack,
+      sideShade,
+    });
+
+    return { sampledFront: sFront, sampledSide: sSide, voxelModel: model };
+  }, [
+    frontSource,
+    sideSource,
+    resolution,
+    depth,
+    mode,
+    removeBackground,
+    bgTolerance,
+    useStudioPalette,
+    activePalette,
+    mirrorBack,
+    sideShade,
+  ]);
+
+  const { geometry, triangleCount } = useMemo(
+    () => buildVoxelGeometry(voxelModel, voxelScale),
+    [voxelModel, voxelScale]
+  );
+
+  // Dispose old geometry when replaced
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
+  // Draw 2D sampled reference previews
+  useEffect(() => {
+    if (frontPreviewRef.current) {
+      drawSampledPreview(frontPreviewRef.current, sampledFront);
+    }
+  }, [sampledFront]);
+
+  useEffect(() => {
+    if (sidePreviewRef.current && sampledSide) {
+      drawSampledPreview(sidePreviewRef.current, sampledSide);
+    }
+  }, [sampledSide]);
+
+  // Initialize Three.js scene once
+  useEffect(() => {
+    const container = viewportRef.current;
+    if (!container) return;
+
+    const scene = new THREE.Scene();
+    sceneRef.current = scene;
+
+    const width = container.clientWidth || 640;
+    const height = container.clientHeight || 480;
+
+    const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 400);
+    camera.position.set(22, 18, 28);
+    cameraRef.current = camera;
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      preserveDrawingBuffer: true,
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(width, height);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    container.innerHTML = '';
+    container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.autoRotate = true;
+    controls.autoRotateSpeed = 1.8;
+    controls.target.set(0, 8, 0);
+    controlsRef.current = controls;
+
+    // Studio 3-point lighting
+    const hemi = new THREE.HemisphereLight(0xf1f5ff, 0x26293d, 1.15);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.6);
+    keyLight.position.set(24, 34, 26);
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0xa5b4fc, 0.85);
+    rimLight.position.set(-24, 18, -22);
+    scene.add(rimLight);
+
+    const floorGrid = new THREE.GridHelper(48, 24, 0x525d82, 0x262d42);
+    floorGrid.position.y = -0.01;
+    scene.add(floorGrid);
+    gridRef.current = floorGrid;
+
+    const material = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.65,
+      metalness: 0.05,
+    });
+
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), material);
+    scene.add(mesh);
+    meshRef.current = mesh;
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const w = Math.max(100, entry.contentRect.width);
+      const h = Math.max(100, entry.contentRect.height);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+    resizeObserver.observe(container);
+
+    let rafId = 0;
+    const animate = () => {
+      rafId = window.requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+      controls.dispose();
+      material.dispose();
+      mesh.geometry.dispose();
+      floorGrid.geometry.dispose();
+      if (Array.isArray(floorGrid.material)) {
+        floorGrid.material.forEach((m) => m.dispose());
+      } else {
+        floorGrid.material.dispose();
+      }
+      renderer.dispose();
+      rendererRef.current = null;
+      sceneRef.current = null;
+      meshRef.current = null;
+      controlsRef.current = null;
+    };
+  }, []);
+
+  // Sync generated geometry with Three.js mesh & frame camera target
+  useEffect(() => {
+    const mesh = meshRef.current;
+    const controls = controlsRef.current;
+    if (!mesh) return;
+    mesh.geometry = geometry;
+    if (controls && voxelModel.sizeY > 0) {
+      controls.target.set(0, voxelModel.sizeY * 0.5, 0);
+    }
+  }, [geometry, voxelModel.sizeY]);
+
+  // Sync viewer flags
+  useEffect(() => {
+    if (controlsRef.current) {
+      controlsRef.current.autoRotate = autoRotate;
+    }
+  }, [autoRotate]);
+
+  useEffect(() => {
+    if (gridRef.current) {
+      gridRef.current.visible = showFloorGrid;
+    }
+  }, [showFloorGrid]);
+
+  useEffect(() => {
+    const mat = meshRef.current?.material;
+    if (mat instanceof THREE.MeshStandardMaterial) {
+      mat.roughness = roughness;
+      mat.wireframe = wireframe;
+      mat.needsUpdate = true;
+    }
+  }, [roughness, wireframe]);
+
+  const resetCamera = useCallback(() => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+    const radius = Math.max(voxelModel.sizeX, voxelModel.sizeY, voxelModel.sizeZ, 14);
+    camera.position.set(radius * 1.15, radius * 0.9, radius * 1.45);
+    controls.target.set(0, voxelModel.sizeY * 0.5, 0);
+    controls.update();
+  }, [voxelModel.sizeX, voxelModel.sizeY, voxelModel.sizeZ]);
+
+  const loadImageFile = useCallback(
+    (file: File, target: 'front' | 'side') => {
+      if (!file.type.startsWith('image/')) {
+        notify('Por favor selecciona un archivo de imagen (PNG, JPG, WebP)');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          if (target === 'front') {
+            setFrontSource(img);
+            setFrontLabel(file.name);
+            notify(`Referencia frontal cargada: ${file.name}`);
+          } else {
+            setSideSource(img);
+            setSideLabel(file.name);
+            setMode('dual-view');
+            notify(`Referencia lateral cargada: ${file.name}`);
+          }
+        };
+        img.src = String(reader.result);
+      };
+      reader.readAsDataURL(file);
+    },
+    [notify]
+  );
+
+  const selectPreset = (preset: DemoPresetId, label: string, recommendedMode: VoxelMode) => {
+    setFrontSource(createDemoReferenceCanvas(preset));
+    setFrontLabel(`Preset: ${label}`);
+    setSideSource(null);
+    setSideLabel('');
+    setResolution(16);
+    setMode(recommendedMode);
+  };
+
+  const handleExportGlb = async () => {
+    if (!meshRef.current || voxelModel.voxels.length === 0) return;
+    try {
+      await exportVoxelGlb(meshRef.current, `modelo-voxel-${mode}-${resolution}px.glb`);
+      notify('Modelo 3D .GLB exportado (Godot / Unity / Blender)');
+    } catch {
+      notify('No se pudo exportar el archivo .GLB');
+    }
+  };
+
+  const handleExportObj = () => {
+    if (voxelModel.voxels.length === 0) return;
+    exportVoxelObj(geometry, `modelo-voxel-${mode}-${resolution}px.obj`);
+    notify('Modelo 3D .OBJ exportado con colores por vértice');
+  };
+
+  const handleExportVox = () => {
+    if (voxelModel.voxels.length === 0) return;
+    exportVoxelMagicaVox(voxelModel, `modelo-voxel-${mode}-${resolution}px.vox`);
+    notify('Archivo .VOX exportado para MagicaVoxel');
+  };
+
+  const handleExportSnapshot = () => {
+    const renderer = rendererRef.current;
+    const scene = sceneRef.current;
+    const camera = cameraRef.current;
+    if (!renderer || !scene || !camera) return;
+    const prevGrid = gridRef.current?.visible ?? false;
+    if (gridRef.current) gridRef.current.visible = false;
+    renderer.render(scene, camera);
+    downloadCanvasPng(renderer.domElement, `render-voxel-3d-${mode}.png`);
+    if (gridRef.current) gridRef.current.visible = prevGrid;
+    notify('Render 3D PNG transparente guardado');
+  };
+
+  return (
+    <div className="tool-workspace-grid">
+      {/* Left column: Reference image & Sculpting settings */}
+      <aside className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <h3 className="panel-title">Imagen de Referencia</h3>
+
+        <div
+          className={`dropzone-box ${isDraggingFront ? 'dragging' : ''}`}
+          onClick={() => frontInputRef.current?.click()}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingFront(true);
+          }}
+          onDragLeave={() => setIsDraggingFront(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingFront(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file) loadImageFile(file, 'front');
+          }}
+        >
+          <canvas
+            ref={frontPreviewRef}
+            width={84}
+            height={84}
+            className="checkerboard"
+            style={{ borderRadius: 6, imageRendering: 'pixelated', border: '1px solid var(--border-subtle)' }}
+          />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
+              <Upload size={13} /> Subir imagen
+            </div>
+            <div
+              style={{
+                fontSize: 11,
+                color: 'var(--text-muted)',
+                marginTop: 3,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={frontLabel}
+            >
+              {frontLabel}
+            </div>
+            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>PNG, JPG o WebP</div>
+          </div>
+          <input
+            ref={frontInputRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) loadImageFile(file, 'front');
+              e.target.value = '';
+            }}
+          />
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: '6px 4px', fontSize: 11 }}
+            onClick={() => selectPreset('potion', 'Poción Mágica', 'lathe')}
+          >
+            Poción
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: '6px 4px', fontSize: 11 }}
+            onClick={() => selectPreset('sword', 'Espada Pixel', 'extrude')}
+          >
+            Espada
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: '6px 4px', fontSize: 11 }}
+            onClick={() => selectPreset('slime', 'Slime', 'inflate')}
+          >
+            Slime
+          </button>
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
+          <h3 className="panel-title">Esculpido 3D</h3>
+
+          <div className="field-group">
+            <label className="field-label">Modo de volumen</label>
+            <select
+              className="field-select"
+              value={mode}
+              onChange={(e) => setMode(e.target.value as VoxelMode)}
+            >
+              {(Object.keys(MODE_LABELS) as VoxelMode[]).map((k) => (
+                <option key={k} value={k}>
+                  {MODE_LABELS[k].title}
+                </option>
+              ))}
+            </select>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.35 }}>
+              {MODE_LABELS[mode].hint}
+            </span>
+          </div>
+
+          {mode === 'dual-view' && (
+            <div className="field-group">
+              <label className="field-label">
+                <span>Vista lateral (Perfil)</span>
+                {sideSource && (
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    style={{ padding: 2 }}
+                    onClick={() => {
+                      setSideSource(null);
+                      setSideLabel('');
+                    }}
+                    title="Quitar vista lateral"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                )}
+              </label>
+              <button
+                type="button"
+                className="btn"
+                style={{ width: '100%', justifyContent: 'flex-start', gap: 10 }}
+                onClick={() => sideInputRef.current?.click()}
+              >
+                {sideSource ? (
+                  <canvas
+                    ref={sidePreviewRef}
+                    width={32}
+                    height={32}
+                    className="checkerboard"
+                    style={{ borderRadius: 4, imageRendering: 'pixelated' }}
+                  />
+                ) : (
+                  <ImagePlus size={15} />
+                )}
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {sideLabel || 'Cargar imagen lateral...'}
+                </span>
+              </button>
+              <input
+                ref={sideInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) loadImageFile(file, 'side');
+                  e.target.value = '';
+                }}
+              />
+            </div>
+          )}
+
+          <div className="field-group">
+            <label className="field-label">
+              <span>Resolución Voxel</span>
+              <span className="mono">
+                {resolution}×{resolution}
+              </span>
+            </label>
+            <input
+              type="range"
+              className="field-range"
+              min={10}
+              max={48}
+              step={2}
+              value={resolution}
+              onChange={(e) => setResolution(Number(e.target.value))}
+            />
+          </div>
+
+          {mode !== 'lathe' && mode !== 'dual-view' && (
+            <div className="field-group">
+              <label className="field-label">
+                <span>Profundidad / Grosor</span>
+                <span className="mono">{depth} vox</span>
+              </label>
+              <input
+                type="range"
+                className="field-range"
+                min={1}
+                max={20}
+                value={depth}
+                onChange={(e) => setDepth(Number(e.target.value))}
+              />
+            </div>
+          )}
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={removeBackground}
+              onChange={(e) => setRemoveBackground(e.target.checked)}
+            />
+            <span>Quitar fondo sólido automáticamente</span>
+          </label>
+
+          {removeBackground && (
+            <div className="field-group" style={{ marginTop: 6 }}>
+              <label className="field-label">
+                <span>Tolerancia de fondo</span>
+                <span className="mono">{bgTolerance}</span>
+              </label>
+              <input
+                type="range"
+                className="field-range"
+                min={5}
+                max={95}
+                value={bgTolerance}
+                onChange={(e) => setBgTolerance(Number(e.target.value))}
+              />
+            </div>
+          )}
+
+          <label className="checkbox-row" style={{ marginTop: 6 }}>
+            <input
+              type="checkbox"
+              checked={useStudioPalette}
+              onChange={(e) => setUseStudioPalette(e.target.checked)}
+            />
+            <span>Adaptar a la paleta del Estudio</span>
+          </label>
+
+          {mode === 'relief' && (
+            <label className="checkbox-row" style={{ marginTop: 6 }}>
+              <input
+                type="checkbox"
+                checked={mirrorBack}
+                onChange={(e) => setMirrorBack(e.target.checked)}
+              />
+              <span>Relieve simétrico (doble cara)</span>
+            </label>
+          )}
+        </div>
+      </aside>
+
+      {/* Center column: Interactive Three.js 3D Viewport */}
+      <section className="panel" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <span className="panel-title" style={{ margin: 0 }}>
+            <Box size={14} /> Visor Voxel 3D Interactivo
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className={`btn ${autoRotate ? 'btn-active' : ''}`}
+              onClick={() => setAutoRotate((v) => !v)}
+              title="Auto-rotación"
+            >
+              <RotateCw size={13} /> Rotar
+            </button>
+            <button
+              type="button"
+              className={`btn ${showFloorGrid ? 'btn-active' : ''}`}
+              onClick={() => setShowFloorGrid((v) => !v)}
+              title="Mostrar cuadrícula de suelo"
+            >
+              <Grid3x3 size={13} /> Suelo
+            </button>
+            <button type="button" className="btn" onClick={resetCamera} title="Centrar cámara">
+              <RotateCcw size={13} /> Centrar
+            </button>
+          </div>
+        </div>
+
+        <div className="voxel-viewport-shell">
+          <div ref={viewportRef} className="voxel-viewport-canvas" />
+          <div className="voxel-stats-bar">
+            <span>
+              Vóxeles: <strong className="mono">{voxelModel.voxels.length.toLocaleString()}</strong>
+            </span>
+            <span>
+              Triángulos: <strong className="mono">{triangleCount.toLocaleString()}</strong>
+            </span>
+            <span>
+              Tamaño:{' '}
+              <strong className="mono">
+                {voxelModel.sizeX}×{voxelModel.sizeY}×{voxelModel.sizeZ}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'center' }}>
+          Arrastra para orbitar · Rueda para zoom · Clic derecho para desplazar · Malla optimizada sin caras ocultas
+        </div>
+      </section>
+
+      {/* Right column: Material & 3D Engine Exports */}
+      <aside className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div>
+          <h3 className="panel-title">Estilo y Material</h3>
+
+          <div className="field-group">
+            <label className="field-label">
+              <span>Separación de bloques</span>
+              <span className="mono">{voxelScale >= 0.995 ? 'Sólido' : `${Math.round(voxelScale * 100)}%`}</span>
+            </label>
+            <input
+              type="range"
+              className="field-range"
+              min={0.88}
+              max={1.0}
+              step={0.02}
+              value={voxelScale}
+              onChange={(e) => setVoxelScale(Number(e.target.value))}
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">
+              <span>Sombreado lateral</span>
+              <span className="mono">{Math.round(sideShade * 100)}%</span>
+            </label>
+            <input
+              type="range"
+              className="field-range"
+              min={0}
+              max={0.35}
+              step={0.05}
+              value={sideShade}
+              onChange={(e) => setSideShade(Number(e.target.value))}
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">
+              <span>Rugosidad (Roughness)</span>
+              <span className="mono">{roughness.toFixed(2)}</span>
+            </label>
+            <input
+              type="range"
+              className="field-range"
+              min={0.15}
+              max={1.0}
+              step={0.05}
+              value={roughness}
+              onChange={(e) => setRoughness(Number(e.target.value))}
+            />
+          </div>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={wireframe}
+              onChange={(e) => setWireframe(e.target.checked)}
+            />
+            <span>Vista alambre (Wireframe)</span>
+          </label>
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14 }}>
+          <h3 className="panel-title">Exportar Modelo 3D</h3>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleExportGlb}
+              disabled={voxelModel.voxels.length === 0}
+            >
+              <Download size={14} /> Exportar .GLB (Godot / Unity / Blender)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleExportVox}
+              disabled={voxelModel.voxels.length === 0}
+            >
+              <Download size={14} /> Exportar .VOX (MagicaVoxel)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleExportObj}
+              disabled={voxelModel.voxels.length === 0}
+            >
+              <Download size={14} /> Exportar .OBJ (Vertex Color)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleExportSnapshot}
+              disabled={voxelModel.voxels.length === 0}
+            >
+              <Camera size={14} /> Captura 3D (PNG Transparente)
+            </button>
+          </div>
+          <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 10, marginBottom: 0, lineHeight: 1.45 }}>
+            Consejo: para mallas ultraligeras en tu juego, mantén la separación en <strong>Sólido</strong> (activa la eliminación de caras ocultas).
+          </p>
+        </div>
+      </aside>
+    </div>
+  );
+}

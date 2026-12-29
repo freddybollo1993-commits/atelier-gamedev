@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { Suspense, useCallback, useRef, useState } from 'react';
 import { StudioShell } from './components/StudioShell';
 import { DEFAULT_PALETTES } from './core/defaultPalettes';
 import { ART_TOOLS } from './tools/registry';
@@ -38,13 +38,21 @@ export function App() {
           notify('Paleta del estudio actualizada');
         }}
       >
-        <ToolComponent
-          activePalette={activePalette}
-          activeColor={activeColor}
-          setActiveColor={setActiveColor}
-          setActivePalette={setActivePalette}
-          notify={notify}
-        />
+        <Suspense
+          fallback={
+            <div className="panel" style={{ padding: 32, textAlign: 'center', color: 'var(--text-secondary)' }}>
+              Cargando módulo artístico...
+            </div>
+          }
+        >
+          <ToolComponent
+            activePalette={activePalette}
+            activeColor={activeColor}
+            setActiveColor={setActiveColor}
+            setActivePalette={setActivePalette}
+            notify={notify}
+          />
+        </Suspense>
       </StudioShell>
 
       {toast && <div className="toast-banner">{toast}</div>}
