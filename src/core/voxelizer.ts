@@ -5,6 +5,13 @@ import { downloadBlob, downloadTextFile } from './export';
 
 export type VoxelMode = 'multi-view' | 'volumetric' | 'inflate' | 'extrude' | 'relief' | 'lathe';
 export type VoxelShapeStyle = 'chibi-voxel' | 'organic';
+export type CarvingMode = 'soft-sdf' | 'strict';
+
+export interface CropMargins {
+  top: number; // percentage 0..35
+  sides: number; // percentage 0..35
+  bottom: number; // percentage 0..35
+}
 
 export type ViewAngle =
   | 'front'
@@ -24,6 +31,7 @@ export interface MultiViewInput {
   flipX?: boolean;
   offsetX?: number;
   offsetY?: number;
+  overrideMask?: Uint8Array | null; // 128x128: 0=auto, 1=force keep, 2=force erase
 }
 
 export interface PixelCell {
@@ -92,6 +100,7 @@ export interface VoxelBuildOptions {
   softConsensus: boolean; // allow N-1 matches when >= 4 views are provided
   isolateSubject: boolean; // remove disconnected dark edge slabs and floating dust
   alignBySpine: boolean; // align multi-view silhouettes by torso/head spine centroid
+  carvingMode: CarvingMode; // 'soft-sdf' forgives curved/AI turnarounds; 'strict' exact visual hull
 }
 
 export interface SampleOptions {
@@ -102,6 +111,8 @@ export interface SampleOptions {
   isolateSubject: boolean;
   useStudioPalette: boolean;
   studioPalette: string[];
+  cropMargins?: CropMargins;
+  overrideMask?: Uint8Array | null; // 128x128: 0=auto, 1=force keep, 2=force erase
 }
 
 export interface CleanedForeground {
@@ -502,10 +513,37 @@ export function extractCleanedForegroundFromRgba(
     fgMask[i] = a >= 96 ? 1 : 0;
   }
 
-  const x0 = workOffX;
-  const y0 = workOffY;
-  const x1 = Math.min(workRes - 1, workOffX + workW - 1);
-  const y1 = Math.min(workRes - 1, workOffY + workH - 1);
+  const rawX0 = workOffX;
+  const rawY0 = workOffY;
+  const rawX1 = Math.min(workRes - 1, workOffX + workW - 1);
+  const rawY1 = Math.min(workRes - 1, workOffY + workH - 1);
+
+  // Optional pre-crop to strip decorative frames, title banners, and ocean floors BEFORE bg detection
+  const padSidesPct = clamp(options.cropMargins?.sides ?? 0, 0, 35);
+  const padTopPct = clamp(options.cropMargins?.top ?? 0, 0, 35);
+  const padBotPct = clamp(options.cropMargins?.bottom ?? 0, 0, 35);
+  const padX = Math.floor((workW * padSidesPct) / 100);
+  const padTop = Math.floor((workH * padTopPct) / 100);
+  const padBot = Math.floor((workH * padBotPct) / 100);
+
+  const canCropX = rawX1 - rawX0 - padX * 2 > 4;
+  const canCropY = rawY1 - rawY0 - padTop - padBot > 4;
+  const x0 = canCropX ? rawX0 + padX : rawX0;
+  const x1 = canCropX ? rawX1 - padX : rawX1;
+  const y0 = canCropY ? rawY0 + padTop : rawY0;
+  const y1 = canCropY ? rawY1 - padBot : rawY1;
+
+  if (x0 > rawX0 || x1 < rawX1 || y0 > rawY0 || y1 < rawY1) {
+    for (let y = 0; y < workRes; y++) {
+      const rowOff = y * workRes;
+      if (y < y0 || y > y1) {
+        fgMask.fill(0, rowOff, rowOff + workRes);
+      } else {
+        for (let x = 0; x < x0; x++) fgMask[rowOff + x] = 0;
+        for (let x = x1 + 1; x < workRes; x++) fgMask[rowOff + x] = 0;
+      }
+    }
+  }
 
   const detected = detectBorderBackground(
     workRgb,
@@ -815,8 +853,42 @@ export function extractCleanedForegroundFromRgba(
     }
   }
 
+  const ov = options.overrideMask && options.overrideMask.length === 128 * 128 ? options.overrideMask : null;
+  const cropSpanX = Math.max(1, x1 - x0 + 1);
+  const cropSpanY = Math.max(1, y1 - y0 + 1);
+
+  // Manual Erase (2) BEFORE isolatePrimarySubject so erased waves/banners split cleanly
+  if (ov) {
+    for (let y = y0; y <= y1; y++) {
+      const my = clamp(Math.floor(((y - y0) * 128) / cropSpanY), 0, 127);
+      const rowOff = y * workRes;
+      const mRowOff = my * 128;
+      for (let x = x0; x <= x1; x++) {
+        const mx = clamp(Math.floor(((x - x0) * 128) / cropSpanX), 0, 127);
+        if (ov[mRowOff + mx] === 2) {
+          fgMask[rowOff + x] = 0;
+        }
+      }
+    }
+  }
+
   if (options.isolateSubject) {
     isolatePrimarySubject(workRgb, fgMask, workRes, x0, y0, x1, y1);
+  }
+
+  // Manual Restore (1) AFTER isolatePrimarySubject so protected shadows stay solid
+  if (ov) {
+    for (let y = y0; y <= y1; y++) {
+      const my = clamp(Math.floor(((y - y0) * 128) / cropSpanY), 0, 127);
+      const rowOff = y * workRes;
+      const mRowOff = my * 128;
+      for (let x = x0; x <= x1; x++) {
+        const mx = clamp(Math.floor(((x - x0) * 128) / cropSpanX), 0, 127);
+        if (ov[mRowOff + mx] === 1 && rgba[(rowOff + x) * 4 + 3] >= 32) {
+          fgMask[rowOff + x] = 1;
+        }
+      }
+    }
   }
 
   let minFx = workRes;
@@ -1127,7 +1199,10 @@ export function sampleMultiViewSet(
 
   const extracted = views.map((v) => ({
     input: v,
-    fg: extractCleanedForeground(v.source, res, options),
+    fg: extractCleanedForeground(v.source, res, {
+      ...options,
+      overrideMask: v.overrideMask ?? null,
+    }),
   }));
 
   const horizontal = extracted.filter(
@@ -1439,7 +1514,7 @@ function inferSegmentBackColor(
   return best;
 }
 
-class DenseVoxelVolume {
+export class DenseVoxelVolume {
   readonly data: Uint32Array;
   readonly gridX: number;
   readonly gridY: number;
@@ -1908,8 +1983,68 @@ function buildDilatedMask(img: SampledImage, radius: number): Uint8Array {
 }
 
 /**
+ * 2D signed distance field (Chamfer): positive inside solid pixels, negative outside, clamped to [-16, 16].
+ */
+function computeSignedDistanceField2D(img: SampledImage): Float32Array {
+  const { width, height, pixels } = img;
+  const total = width * height;
+  const inner = new Float32Array(total);
+  const outer = new Float32Array(total);
+  const INF = 1e6;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (pixels[idx]) {
+        inner[idx] = x === 0 || y === 0 || x === width - 1 || y === height - 1 ? 1 : INF;
+        outer[idx] = 0;
+      } else {
+        inner[idx] = 0;
+        outer[idx] = INF;
+      }
+    }
+  }
+
+  const runChamfer = (arr: Float32Array) => {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        let d = arr[idx];
+        if (d === 0) continue;
+        if (x > 0) d = Math.min(d, arr[idx - 1] + 1);
+        if (y > 0) d = Math.min(d, arr[idx - width] + 1);
+        if (x > 0 && y > 0) d = Math.min(d, arr[idx - width - 1] + 1.414);
+        if (x < width - 1 && y > 0) d = Math.min(d, arr[idx - width + 1] + 1.414);
+        arr[idx] = d;
+      }
+    }
+    for (let y = height - 1; y >= 0; y--) {
+      for (let x = width - 1; x >= 0; x--) {
+        const idx = y * width + x;
+        let d = arr[idx];
+        if (d === 0) continue;
+        if (x < width - 1) d = Math.min(d, arr[idx + 1] + 1);
+        if (y < height - 1) d = Math.min(d, arr[idx + width] + 1);
+        if (x < width - 1 && y < height - 1) d = Math.min(d, arr[idx + width + 1] + 1.414);
+        if (x > 0 && y < height - 1) d = Math.min(d, arr[idx + width - 1] + 1.414);
+        arr[idx] = d;
+      }
+    }
+  };
+
+  runChamfer(inner);
+  runChamfer(outer);
+
+  const sdf = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    sdf[i] = pixels[i] ? Math.min(16, inner[i]) : -Math.min(16, outer[i]);
+  }
+  return sdf;
+}
+
+/**
  * True Multi-Angle 3D Voxel Reconstruction:
- * 1) Visual Hull Space Carving across all views (with optional N-1 soft consensus & corner beveling).
+ * 1) Space Carving (Soft SDF for forgiving AI/photo turnarounds, or Strict binary Visual Hull).
  * 2) Single-pass surface extraction with exact 6-bit faceMask and 3x3x3 outward surface normals.
  * 3) Orthographic Z-buffer visibility & normal-dot-camera coloring from the best photo angle.
  */
@@ -1949,6 +2084,8 @@ export function buildVoxelsFromMultiView(
     return 0;
   });
 
+  const useSoftSdf = options.carvingMode === 'soft-sdf';
+
   const preparedViews = ordered.map((v) => {
     const basis = getViewCameraBasis(v.angle);
     const centerU =
@@ -1964,13 +2101,15 @@ export function buildVoxelsFromMultiView(
       offX: v.offsetX ?? 0,
       offY: v.offsetY ?? 0,
       basis,
-      silMask: buildDilatedMask(v.image, options.hullTolerance),
+      silMask: useSoftSdf ? null : buildDilatedMask(v.image, options.hullTolerance),
+      sdf2D: useSoftSdf ? computeSignedDistanceField2D(v.image) : null,
     };
   });
 
   const viewCount = preparedViews.length;
   const requiredVotes = viewCount >= 4 && options.softConsensus ? viewCount - 1 : viewCount;
   const maxMisses = viewCount - requiredVotes;
+  const softMargin = 0.6 + clamp(options.hullTolerance, 0, 3) * 1.1;
 
   const occ = new Uint8Array(sizeX * sizeY * sizeZ);
 
@@ -1986,34 +2125,84 @@ export function buildVoxelsFromMultiView(
 
       for (let gx = 0; gx < sizeX; gx++) {
         const vx = gx + minVX;
-        let misses = 0;
         let solid = true;
 
-        for (let k = 0; k < viewCount; k++) {
-          const pv = preparedViews[k];
-          let px = 0;
-          let py = 0;
+        if (useSoftSdf) {
+          let min1 = Infinity;
+          let min2 = Infinity;
+          let sum = 0;
 
-          if (pv.basis.kind === 'horizontal') {
-            const u = vx * pv.basis.uAxis[0] + vz * pv.basis.uAxis[2];
-            px = Math.round(u + pv.centerU);
-            py = pyHoriz - pv.offY;
-          } else if (pv.basis.kind === 'top') {
-            px = Math.round(vx + pv.centerU);
-            py = Math.round(vz + pv.halfH - pv.offY);
-          } else {
-            px = Math.round(vx + pv.centerU);
-            py = Math.round(-vz + pv.halfH - pv.offY);
+          for (let k = 0; k < viewCount; k++) {
+            const pv = preparedViews[k];
+            let px = 0;
+            let py = 0;
+            if (pv.basis.kind === 'horizontal') {
+              const u = vx * pv.basis.uAxis[0] + vz * pv.basis.uAxis[2];
+              px = Math.round(u + pv.centerU);
+              py = pyHoriz - pv.offY;
+            } else if (pv.basis.kind === 'top') {
+              px = Math.round(vx + pv.centerU);
+              py = Math.round(vz + pv.halfH - pv.offY);
+            } else {
+              px = Math.round(vx + pv.centerU);
+              py = Math.round(-vz + pv.halfH - pv.offY);
+            }
+
+            let d: number;
+            if (px >= 0 && px < pv.w && py >= 0 && py < pv.h) {
+              d = pv.sdf2D![py * pv.w + px];
+            } else {
+              const outX = px < 0 ? -px : px >= pv.w ? px - pv.w + 1 : 0;
+              const outY = py < 0 ? -py : py >= pv.h ? py - pv.h + 1 : 0;
+              d = -Math.min(16, Math.max(outX, outY, 1));
+            }
+
+            sum += d;
+            if (d < min1) {
+              min2 = min1;
+              min1 = d;
+            } else if (d < min2) {
+              min2 = d;
+            }
           }
 
-          const hit =
-            px >= 0 && px < pv.w && py >= 0 && py < pv.h && pv.silMask[py * pv.w + px] === 1;
+          const avgD = sum / viewCount;
+          if (viewCount >= 4 && options.softConsensus) {
+            solid =
+              min2 >= -softMargin * 0.65 &&
+              avgD >= -0.25 &&
+              min1 >= -(softMargin * 3.5 + 3.0);
+          } else {
+            solid = min1 >= -softMargin && avgD >= 0;
+          }
+        } else {
+          let misses = 0;
+          for (let k = 0; k < viewCount; k++) {
+            const pv = preparedViews[k];
+            let px = 0;
+            let py = 0;
 
-          if (!hit) {
-            misses++;
-            if (misses > maxMisses) {
-              solid = false;
-              break;
+            if (pv.basis.kind === 'horizontal') {
+              const u = vx * pv.basis.uAxis[0] + vz * pv.basis.uAxis[2];
+              px = Math.round(u + pv.centerU);
+              py = pyHoriz - pv.offY;
+            } else if (pv.basis.kind === 'top') {
+              px = Math.round(vx + pv.centerU);
+              py = Math.round(vz + pv.halfH - pv.offY);
+            } else {
+              px = Math.round(vx + pv.centerU);
+              py = Math.round(-vz + pv.halfH - pv.offY);
+            }
+
+            const hit =
+              px >= 0 && px < pv.w && py >= 0 && py < pv.h && pv.silMask![py * pv.w + px] === 1;
+
+            if (!hit) {
+              misses++;
+              if (misses > maxMisses) {
+                solid = false;
+                break;
+              }
             }
           }
         }

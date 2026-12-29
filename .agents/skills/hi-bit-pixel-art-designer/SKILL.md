@@ -34,6 +34,11 @@ Planifica, especifica y estructura assets en pixel art estilo Hi-Bit (32 bits) p
    - Escalar siempre mediante numeros enteros (`x2`, `x3`, `x4`) usando interpolacion **Nearest Neighbor** para conservar pixeles duros y nitidos.
    - En CSS/HTML5, indicar el uso de `image-rendering: pixelated;`.
 
+5. **Turnaround optimizado para conversion a 3D / Voxel**
+   - Generar las 4 vistas sobre un **fondo 100 % liso y contrastante** (por ejemplo magenta `#ff00ff` o verde chroma `#00ff00` ausente en la criatura), **sin marcos decorativos, sin carteles de texto y sin escenario, niebla u olas**.
+   - Mantener exactamente la misma altura vertical de ojos, cuerpo y base en los 4 angulos, indicando de forma inequívoca la direccion de mirada en cada perfil (`<- Mira a la izquierda` para `90°` y `Mira a la derecha ->` para `270°`).
+   - En criaturas complejas con muchos tentaculos o extremidades finas, usar reconstruccion suave (SDF) o importar una malla base `.GLB`/`.OBJ` para voxelizarla en estilo Hi-Bit sin perder volumen.
+
 ## Gotchas
 
 - No confundir la densidad de pantalla (PPI) con la calidad del pixel art; la definicion real depende del tamano del lienzo nativo y del control manual de cada pixel.

@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   Box,
   Camera,
+  Crop,
   Download,
   FlipHorizontal2,
   Grid3x3,
@@ -15,6 +16,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
 } from 'lucide-react';
 import type { StudioContextProps } from '../../core/types';
 import { rgbToHex, type RGB } from '../../core/color';
@@ -26,6 +28,7 @@ import {
   type DitherMode,
   type TurnaroundAngle,
 } from '../../core/hibit';
+import { loadThreeObjectFromFile, voxelizeThreeObject } from '../../core/meshVoxelizer';
 import {
   buildVoxelGeometry,
   buildVoxelsFromMultiView,
@@ -37,12 +40,14 @@ import {
   exportVoxelObj,
   sampleImageToPixelMatrix,
   sampleMultiViewSet,
+  type CarvingMode,
   type DemoPresetId,
   type SampledImage,
   type ViewAngle,
   type VoxelMode,
   type VoxelShapeStyle,
 } from '../../core/voxelizer';
+import { MaskEditorModal } from './MaskEditorModal';
 
 interface ReferenceViewItem {
   id: string;
@@ -52,6 +57,7 @@ interface ReferenceViewItem {
   flipX: boolean;
   offsetX: number;
   offsetY: number;
+  overrideMask: Uint8Array | null;
   isDemo?: boolean;
 }
 
@@ -60,11 +66,11 @@ const QUICK_RESOLUTIONS = [32, 48, 64, 96, 128];
 const VIEW_ANGLE_OPTIONS: { value: ViewAngle; label: string; short: string }[] = [
   { value: 'front', label: 'Frente (0°)', short: 'Frente' },
   { value: 'front-right', label: '3/4 Der (45°)', short: '3/4 Der' },
-  { value: 'right', label: 'Perfil mirando Izq. (90°)', short: 'Perfil Izq.' },
+  { value: 'right', label: '← Mira a la Izquierda (90°)', short: '← Izq.' },
   { value: 'back-right', label: '3/4 Atrás Der (135°)', short: '3/4 A.Der' },
   { value: 'back', label: 'Atrás / Espalda (180°)', short: 'Atrás' },
   { value: 'back-left', label: '3/4 Atrás Izq (225°)', short: '3/4 A.Izq' },
-  { value: 'left', label: 'Perfil mirando Der. (270°)', short: 'Perfil Der.' },
+  { value: 'left', label: 'Mira a la Derecha → (270°)', short: 'Der. →' },
   { value: 'front-left', label: '3/4 Izq (315°)', short: '3/4 Izq' },
   { value: 'top', label: 'Arriba (Top)', short: 'Arriba' },
   { value: 'bottom', label: 'Abajo (Bottom)', short: 'Abajo' },
@@ -240,11 +246,13 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       flipX: false,
       offsetX: 0,
       offsetY: 0,
+      overrideMask: null,
       isDemo: true,
     },
   ]);
 
   const [mode, setMode] = useState<VoxelMode>('volumetric');
+  const [carvingMode, setCarvingMode] = useState<CarvingMode>('soft-sdf');
   const [shapeStyle, setShapeStyle] = useState<VoxelShapeStyle>('chibi-voxel');
   const [resolution, setResolution] = useState<number>(64);
   const [volumeFactor, setVolumeFactor] = useState<number>(0.75);
@@ -252,9 +260,16 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [depth, setDepth] = useState<number>(12);
   const [hullTolerance, setHullTolerance] = useState<number>(1);
   const [hullRounding, setHullRounding] = useState<number>(0.35);
-  const [softConsensus, setSoftConsensus] = useState<boolean>(false);
+  const [softConsensus, setSoftConsensus] = useState<boolean>(true);
   const [isolateSubject, setIsolateSubject] = useState<boolean>(true);
   const [alignBySpine, setAlignBySpine] = useState<boolean>(true);
+
+  const [cropTop, setCropTop] = useState<number>(0);
+  const [cropSides, setCropSides] = useState<number>(0);
+  const [cropBottom, setCropBottom] = useState<number>(0);
+  const [editingMaskViewId, setEditingMaskViewId] = useState<string | null>(null);
+  const [importedMeshRoot, setImportedMeshRoot] = useState<THREE.Object3D | null>(null);
+  const [importedMeshName, setImportedMeshName] = useState<string>('');
 
   const [removeBackground, setRemoveBackground] = useState<boolean>(true);
   const [bgTolerance, setBgTolerance] = useState<number>(48);
@@ -294,6 +309,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const mainInputRef = useRef<HTMLInputElement | null>(null);
   const appendInputRef = useRef<HTMLInputElement | null>(null);
+  const meshInputRef = useRef<HTMLInputElement | null>(null);
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -302,8 +318,13 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const meshRef = useRef<THREE.Mesh | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
 
-  const { sampledById, detectedBg, detectedBgKind, voxelModel } = useMemo(() => {
-    const sampleOpts = {
+  const cropMargins = useMemo(
+    () => ({ top: cropTop, sides: cropSides, bottom: cropBottom }),
+    [cropTop, cropSides, cropBottom]
+  );
+
+  const sampleOpts = useMemo(
+    () => ({
       removeBackground,
       bgTolerance: deferredBgTolerance,
       customBgColor,
@@ -311,7 +332,39 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       isolateSubject,
       useStudioPalette,
       studioPalette: activePalette,
-    };
+      cropMargins,
+    }),
+    [
+      removeBackground,
+      deferredBgTolerance,
+      customBgColor,
+      globalChromaKey,
+      isolateSubject,
+      useStudioPalette,
+      activePalette,
+      cropMargins,
+    ]
+  );
+
+  const { sampledById, detectedBg, detectedBgKind, voxelModel } = useMemo(() => {
+    const map = new Map<string, SampledImage>();
+
+    if (importedMeshRoot) {
+      const model = voxelizeThreeObject(importedMeshRoot, {
+        resolution: deferredResolution,
+        hiBitEnabled,
+        hiBitColors: deferredHiBitColors,
+        hiBitHueShift: deferredHiBitHueShift,
+        useStudioPalette,
+        studioPalette: activePalette,
+      });
+      return {
+        sampledById: map,
+        detectedBg: null,
+        detectedBgKind: 'none' as const,
+        voxelModel: model,
+      };
+    }
 
     const buildOpts = {
       resolution: deferredResolution,
@@ -326,6 +379,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       globalChromaKey,
       isolateSubject,
       alignBySpine,
+      carvingMode,
       useStudioPalette,
       studioPalette: activePalette,
       cleanBack,
@@ -336,8 +390,6 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       softConsensus,
     };
 
-    const map = new Map<string, SampledImage>();
-
     if (mode === 'multi-view' && views.length >= 2) {
       const mvResult = sampleMultiViewSet(
         views.map((v) => ({
@@ -346,6 +398,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
           flipX: v.flipX,
           offsetX: v.offsetX,
           offsetY: v.offsetY,
+          overrideMask: v.overrideMask,
         })),
         deferredResolution,
         { ...sampleOpts, alignBySpine }
@@ -397,6 +450,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       sampleImageToPixelMatrix(v.source, deferredResolution, {
         ...sampleOpts,
         flipX: v.flipX,
+        overrideMask: v.overrideMask,
       })
     );
     const finalSamples =
@@ -445,8 +499,11 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       voxelModel: model,
     };
   }, [
+    importedMeshRoot,
     views,
     mode,
+    carvingMode,
+    sampleOpts,
     deferredResolution,
     deferredDepth,
     deferredVolumeFactor,
@@ -660,16 +717,21 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             flipX: false,
             offsetX: 0,
             offsetY: 0,
+            overrideMask: null,
             isDemo: false,
           };
         });
 
         const nextViews = [...baseItems, ...added];
         if (shouldReplaceDemo) setCustomBgColor(null);
+        setImportedMeshRoot(null);
+        setImportedMeshName('');
         setViews(nextViews);
         setResolution((r) => (r < 48 ? 64 : r));
         if (hasDepthAngle(nextViews)) {
           setMode('multi-view');
+          setCarvingMode('soft-sdf');
+          if (nextViews.length >= 4) setSoftConsensus(true);
         }
         setFrameTrigger((t) => t + 1);
         notify(
@@ -684,8 +746,26 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     [views, notify]
   );
 
+  const handleImportMeshFile = async (file: File) => {
+    try {
+      const obj = await loadThreeObjectFromFile(file);
+      setImportedMeshRoot(obj);
+      setImportedMeshName(file.name);
+      setResolution((r) => (r < 48 ? 64 : r));
+      setFrameTrigger((t) => t + 1);
+      notify(`Modelo 3D cargado para voxelizar: ${file.name}`);
+    } catch {
+      notify('No se pudo leer el modelo 3D (.GLB, .GLTF o .OBJ)');
+    }
+  };
+
   const selectSinglePreset = (preset: DemoPresetId, label: string, recommendedMode: VoxelMode, res = 24) => {
     setCustomBgColor(null);
+    setImportedMeshRoot(null);
+    setImportedMeshName('');
+    setCropTop(0);
+    setCropSides(0);
+    setCropBottom(0);
     setViews([
       {
         id: makeViewId(),
@@ -695,6 +775,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         flipX: false,
         offsetX: 0,
         offsetY: 0,
+        overrideMask: null,
         isDemo: true,
       },
     ]);
@@ -705,6 +786,11 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
 
   const selectDemoMultiView = () => {
     setCustomBgColor(null);
+    setImportedMeshRoot(null);
+    setImportedMeshName('');
+    setCropTop(0);
+    setCropSides(0);
+    setCropBottom(0);
     const demoSet = createDemoMultiViewSet();
     setViews(
       demoSet.map((d) => ({
@@ -715,11 +801,14 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         flipX: false,
         offsetX: 0,
         offsetY: 0,
+        overrideMask: null,
         isDemo: true,
       }))
     );
     setResolution(24);
     setMode('multi-view');
+    setCarvingMode('strict');
+    setSoftConsensus(false);
     setHullTolerance(0);
     setHullRounding(0.2);
     setFrameTrigger((t) => t + 1);
@@ -941,6 +1030,15 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                   </select>
                   <button
                     type="button"
+                    className={`btn btn-icon ${view.overrideMask ? 'btn-active' : ''}`}
+                    style={{ padding: 5 }}
+                    onClick={() => setEditingMaskViewId(view.id)}
+                    title="Editar máscara manual (Borrar / Restaurar / Varita)"
+                  >
+                    <Wand2 size={12} />
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-icon ${view.flipX ? 'btn-active' : ''}`}
                     style={{ padding: 5 }}
                     onClick={() => toggleViewFlipX(view.id)}
@@ -1032,6 +1130,45 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
           }}
         />
 
+        <button
+          type="button"
+          className={`btn ${importedMeshRoot ? 'btn-active' : ''}`}
+          style={{ width: '100%', fontSize: 11 }}
+          onClick={() => meshInputRef.current?.click()}
+        >
+          <Box size={13} /> Importar 3D (.GLB / .OBJ → Pixel 3D)
+        </button>
+        <input
+          ref={meshInputRef}
+          type="file"
+          accept=".glb,.gltf,.obj"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleImportMeshFile(file);
+            e.target.value = '';
+          }}
+        />
+
+        {importedMeshRoot && (
+          <div className="angle-status-pill" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 0 }}>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <strong>3D:</strong> {importedMeshName}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '2px 6px', fontSize: 10, flexShrink: 0 }}
+              onClick={() => {
+                setImportedMeshRoot(null);
+                setImportedMeshName('');
+              }}
+            >
+              Volver a 2D
+            </button>
+          </div>
+        )}
+
         <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: -4 }}>
           <Pipette size={10} style={{ verticalAlign: 'middle' }} /> Toca una miniatura para marcar su color de fondo
         </div>
@@ -1114,6 +1251,18 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                     Agrega una vista lateral (Derecha / Izquierda), diagonal o Arriba para tallar profundidad real; mientras tanto usa volumen automático.
                   </>
                 )}
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">Modo de tallado</label>
+                <select
+                  className="field-select"
+                  value={carvingMode}
+                  onChange={(e) => setCarvingMode(e.target.value as CarvingMode)}
+                >
+                  <option value="soft-sdf">Tallado Suave SDF (Recomendado IA / fotos)</option>
+                  <option value="strict">Intersección Estricta (Hojas exactas)</option>
+                </select>
               </div>
 
               <div className="field-group">
@@ -1377,6 +1526,64 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
               />
               <span>Aislar sujeto principal (limpiar bordes/ruido)</span>
             </label>
+
+            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10, marginTop: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <Crop size={12} /> Recorte de marco / escena
+                </span>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '2px 6px', fontSize: 10 }}
+                    onClick={() => {
+                      setCropTop(14);
+                      setCropSides(5);
+                      setCropBottom(0);
+                    }}
+                    title="Quitar título superior (14%) y marcos laterales (5%)"
+                  >
+                    Marco
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '2px 6px', fontSize: 10 }}
+                    onClick={() => {
+                      setCropTop(0);
+                      setCropSides(0);
+                      setCropBottom(0);
+                    }}
+                  >
+                    0%
+                  </button>
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+                <div>
+                  <div style={{ fontSize: 10, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Arr.</span>
+                    <span className="mono">{cropTop}%</span>
+                  </div>
+                  <input type="range" className="field-range" min={0} max={35} value={cropTop} onChange={(e) => setCropTop(Number(e.target.value))} />
+                </div>
+                <div>
+                  <div style={{ fontSize: 10, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Lad.</span>
+                    <span className="mono">{cropSides}%</span>
+                  </div>
+                  <input type="range" className="field-range" min={0} max={35} value={cropSides} onChange={(e) => setCropSides(Number(e.target.value))} />
+                </div>
+                <div>
+                  <div style={{ fontSize: 10, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Aba.</span>
+                    <span className="mono">{cropBottom}%</span>
+                  </div>
+                  <input type="range" className="field-range" min={0} max={35} value={cropBottom} onChange={(e) => setCropBottom(Number(e.target.value))} />
+                </div>
+              </div>
+            </div>
 
             <label className="checkbox-row" style={{ marginTop: 8 }}>
               <input
@@ -1708,6 +1915,27 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
           </p>
         </div>
       </aside>
+
+      {editingMaskViewId && (() => {
+        const targetView = views.find((v) => v.id === editingMaskViewId);
+        if (!targetView) return null;
+        return (
+          <MaskEditorModal
+            source={targetView.source}
+            label={targetView.label}
+            cropMargins={cropMargins}
+            sampleOptions={sampleOpts}
+            initialMask={targetView.overrideMask}
+            onSave={(mask) => {
+              setViews((prev) =>
+                prev.map((v) => (v.id === targetView.id ? { ...v, overrideMask: mask } : v))
+              );
+              notify(mask ? `Máscara aplicada a ${targetView.label}` : `Máscara reiniciada en ${targetView.label}`);
+            }}
+            onClose={() => setEditingMaskViewId(null)}
+          />
+        );
+      })()}
     </div>
   );
 }
