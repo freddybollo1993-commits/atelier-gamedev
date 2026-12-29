@@ -8,15 +8,24 @@ import {
   FlipHorizontal2,
   Grid3x3,
   ImagePlus,
+  Layers,
   Pipette,
   RotateCcw,
   RotateCw,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type { StudioContextProps } from '../../core/types';
 import { rgbToHex, type RGB } from '../../core/color';
 import { downloadCanvasPng } from '../../core/export';
+import {
+  extractSharedHiBitPalette,
+  renderVoxelTurnaroundCanvases,
+  stylizeSampledImageHiBit,
+  type DitherMode,
+  type TurnaroundAngle,
+} from '../../core/hibit';
 import {
   buildVoxelGeometry,
   buildVoxelsFromMultiView,
@@ -136,6 +145,7 @@ function drawSampledPreview(canvas: HTMLCanvasElement, sampled: SampledImage | u
   if (!ctx) return;
   const cw = canvas.width;
   const ch = canvas.height;
+  ctx.imageSmoothingEnabled = false;
   ctx.clearRect(0, 0, cw, ch);
   if (!sampled || sampled.width === 0 || sampled.height === 0) return;
 
@@ -252,6 +262,13 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [globalChromaKey, setGlobalChromaKey] = useState<boolean>(false);
   const [cleanBack, setCleanBack] = useState<boolean>(true);
   const [useStudioPalette, setUseStudioPalette] = useState<boolean>(false);
+  const [hiBitEnabled, setHiBitEnabled] = useState<boolean>(true);
+  const [hiBitColors, setHiBitColors] = useState<number>(32);
+  const [hiBitHueShift, setHiBitHueShift] = useState<number>(0.35);
+  const [ditherMode, setDitherMode] = useState<DitherMode>('bayer2');
+  const [ditherStrength, setDitherStrength] = useState<number>(0.25);
+  const [turnaroundNativeSize, setTurnaroundNativeSize] = useState<number>(256);
+  const [turnaroundScale, setTurnaroundScale] = useState<number>(2);
   const [mirrorBack, setMirrorBack] = useState<boolean>(true);
   const [sideShade, setSideShade] = useState<number>(0.12);
 
@@ -270,6 +287,9 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const deferredBgTolerance = useDeferredValue(bgTolerance);
   const deferredHullTolerance = useDeferredValue(hullTolerance);
   const deferredHullRounding = useDeferredValue(hullRounding);
+  const deferredHiBitColors = useDeferredValue(hiBitColors);
+  const deferredHiBitHueShift = useDeferredValue(hiBitHueShift);
+  const deferredDitherStrength = useDeferredValue(ditherStrength);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const mainInputRef = useRef<HTMLInputElement | null>(null);
@@ -330,16 +350,33 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         deferredResolution,
         { ...sampleOpts, alignBySpine }
       );
-      mvResult.sampledViews.forEach((sv, idx) => {
+
+      let workingViews = mvResult.sampledViews;
+      if (hiBitEnabled && !useStudioPalette) {
+        const sharedPalette = extractSharedHiBitPalette(
+          workingViews.map((sv) => sv.image),
+          deferredHiBitColors,
+          deferredHiBitHueShift
+        );
+        workingViews = workingViews.map((sv) => ({
+          ...sv,
+          image: stylizeSampledImageHiBit(sv.image, sharedPalette, {
+            ditherMode,
+            ditherStrength: deferredDitherStrength,
+          }),
+        }));
+      }
+
+      workingViews.forEach((sv, idx) => {
         map.set(views[idx].id, sv.image);
       });
       const primarySample =
-        mvResult.sampledViews.find((sv) => sv.angle === 'front')?.image ??
-        mvResult.sampledViews.find((sv) => sv.image.detectedBg !== null)?.image ??
+        workingViews.find((sv) => sv.angle === 'front')?.image ??
+        workingViews.find((sv) => sv.image.detectedBg !== null)?.image ??
         null;
 
       const model = buildVoxelsFromMultiView(
-        mvResult.sampledViews,
+        workingViews,
         {
           sharedHeight: mvResult.sharedHeight,
           estWidthX: mvResult.estWidthX,
@@ -356,14 +393,31 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     }
 
     // Single-view (or optional front + back) pipeline
-    views.forEach((v) => {
-      map.set(
-        v.id,
-        sampleImageToPixelMatrix(v.source, deferredResolution, {
-          ...sampleOpts,
-          flipX: v.flipX,
-        })
-      );
+    const rawSamples = views.map((v) =>
+      sampleImageToPixelMatrix(v.source, deferredResolution, {
+        ...sampleOpts,
+        flipX: v.flipX,
+      })
+    );
+    const finalSamples =
+      hiBitEnabled && !useStudioPalette
+        ? (() => {
+            const sharedPalette = extractSharedHiBitPalette(
+              rawSamples,
+              deferredHiBitColors,
+              deferredHiBitHueShift
+            );
+            return rawSamples.map((img) =>
+              stylizeSampledImageHiBit(img, sharedPalette, {
+                ditherMode,
+                ditherStrength: deferredDitherStrength,
+              })
+            );
+          })()
+        : rawSamples;
+
+    views.forEach((v, idx) => {
+      map.set(v.id, finalSamples[idx]);
     });
 
     const primaryItem = views.find((v) => v.angle === 'front') ?? views[0];
@@ -408,6 +462,11 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     customBgColor,
     globalChromaKey,
     useStudioPalette,
+    hiBitEnabled,
+    deferredHiBitColors,
+    deferredHiBitHueShift,
+    ditherMode,
+    deferredDitherStrength,
     activePalette,
     cleanBack,
     mirrorBack,
@@ -462,18 +521,19 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     controls.target.set(0, 24, 0);
     controlsRef.current = controls;
 
-    const hemi = new THREE.HemisphereLight(0xf1f5ff, 0x26293d, 1.15);
+    // Hi-Bit lighting: cool indigo shadows, warm sunlit key, crisp rim
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x2e254d, 1.15);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
+    const keyLight = new THREE.DirectionalLight(0xfff3d6, 1.55);
     keyLight.position.set(36, 56, 42);
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xfff7ed, 0.55);
+    const fillLight = new THREE.DirectionalLight(0xfff7ed, 0.45);
     fillLight.position.set(0, -10, 28);
     scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight(0xa5b4fc, 0.9);
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.9);
     rimLight.position.set(-42, 30, -36);
     scene.add(rimLight);
 
@@ -739,6 +799,48 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     downloadCanvasPng(renderer.domElement, `render-voxel-3d-${mode}.png`);
     if (gridRef.current) gridRef.current.visible = prevGrid;
     notify('Render 3D PNG transparente guardado');
+  };
+
+  const handleExportTurnaroundSheet = () => {
+    const renderer = rendererRef.current;
+    const mesh = meshRef.current;
+    if (!renderer || !mesh || voxelModel.voxels.length === 0) return;
+    const { sheetCanvas } = renderVoxelTurnaroundCanvases(renderer, mesh, voxelModel, {
+      nativeSize: turnaroundNativeSize,
+      integerScale: turnaroundScale,
+    });
+    downloadCanvasPng(
+      sheetCanvas,
+      `turnaround-4vistas-${turnaroundNativeSize}px@${turnaroundScale}x.png`
+    );
+    notify(
+      `Hoja Turnaround Hi-Bit exportada (${turnaroundNativeSize * 4 * turnaroundScale}×${turnaroundNativeSize * turnaroundScale}px)`
+    );
+  };
+
+  const handleExportTurnaroundSeparate = () => {
+    const renderer = rendererRef.current;
+    const mesh = meshRef.current;
+    if (!renderer || !mesh || voxelModel.voxels.length === 0) return;
+    const labels: Record<TurnaroundAngle, string> = {
+      front: 'frente',
+      right: 'derecha',
+      back: 'atras',
+      left: 'izquierda',
+    };
+    const { views: outViews } = renderVoxelTurnaroundCanvases(renderer, mesh, voxelModel, {
+      nativeSize: turnaroundNativeSize,
+      integerScale: turnaroundScale,
+    });
+    outViews.forEach((v, idx) => {
+      window.setTimeout(() => {
+        downloadCanvasPng(
+          v.canvas,
+          `vista-${labels[v.angle]}-${turnaroundNativeSize}px@${turnaroundScale}x.png`
+        );
+      }, idx * 120);
+    });
+    notify(`Descargando 4 vistas separadas (${turnaroundNativeSize}px @ ${turnaroundScale}× Nearest)`);
   };
 
   const activeBgHex = detectedBg ? rgbToHex(detectedBg) : null;
@@ -1354,9 +1456,105 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         </div>
       </section>
 
-      {/* Right column: Material & 3D Engine Exports */}
+      {/* Right column: Hi-Bit Style, Material & Exports */}
       <aside className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div>
+          <h3 className="panel-title">
+            <Sparkles size={13} /> Acabado Hi-Bit (32-Bit)
+          </h3>
+
+          <label className="checkbox-row" style={{ marginBottom: 10 }}>
+            <input
+              type="checkbox"
+              checked={hiBitEnabled}
+              onChange={(e) => setHiBitEnabled(e.target.checked)}
+              disabled={useStudioPalette}
+            />
+            <span>Paleta unificada + Hue-Shift</span>
+          </label>
+
+          {hiBitEnabled && !useStudioPalette && (
+            <>
+              <div className="field-group">
+                <label className="field-label">
+                  <span>Colores compartidos</span>
+                  <span className="mono">{hiBitColors}</span>
+                </label>
+                <input
+                  type="range"
+                  className="field-range"
+                  min={12}
+                  max={64}
+                  step={4}
+                  value={hiBitColors}
+                  onChange={(e) => setHiBitColors(Number(e.target.value))}
+                />
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4, marginTop: 4 }}>
+                  {[16, 24, 32, 48].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      className={`btn ${hiBitColors === cnt ? 'btn-active' : ''}`}
+                      style={{ padding: '4px 2px', fontSize: 10 }}
+                      onClick={() => setHiBitColors(cnt)}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">
+                  <span>Hue-Shift (Frío / Cálido)</span>
+                  <span className="mono">{Math.round(hiBitHueShift * 100)}%</span>
+                </label>
+                <input
+                  type="range"
+                  className="field-range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={hiBitHueShift}
+                  onChange={(e) => setHiBitHueShift(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">Dithering controlado</label>
+                <select
+                  className="field-select"
+                  value={ditherMode}
+                  onChange={(e) => setDitherMode(e.target.value as DitherMode)}
+                >
+                  <option value="none">Sin dithering (Limpio)</option>
+                  <option value="bayer2">Bayer 2×2 (Sutil Hi-Bit)</option>
+                  <option value="bayer4">Bayer 4×4 (Textura clásica)</option>
+                </select>
+              </div>
+
+              {ditherMode !== 'none' && (
+                <div className="field-group">
+                  <label className="field-label">
+                    <span>Intensidad dithering</span>
+                    <span className="mono">{Math.round(ditherStrength * 100)}%</span>
+                  </label>
+                  <input
+                    type="range"
+                    className="field-range"
+                    min={0.05}
+                    max={0.8}
+                    step={0.05}
+                    value={ditherStrength}
+                    onChange={(e) => setDitherStrength(Number(e.target.value))}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
           <h3 className="panel-title">Estilo y Material</h3>
 
           <div className="field-group">
@@ -1417,7 +1615,59 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
           </label>
         </div>
 
-        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14 }}>
+        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
+          <h3 className="panel-title">
+            <Layers size={13} /> Turnaround 4 Vistas (Hi-Bit)
+          </h3>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 8 }}>
+            <div className="field-group" style={{ marginBottom: 0 }}>
+              <label className="field-label">Lienzo nativo</label>
+              <select
+                className="field-select"
+                value={turnaroundNativeSize}
+                onChange={(e) => setTurnaroundNativeSize(Number(e.target.value))}
+              >
+                <option value={128}>128×128 (Boss)</option>
+                <option value={256}>256×256 (Hi-Bit)</option>
+                <option value={320}>320×320 (Óptimo)</option>
+                <option value={384}>384×384 (Detalle)</option>
+              </select>
+            </div>
+            <div className="field-group" style={{ marginBottom: 0 }}>
+              <label className="field-label">Escala entera</label>
+              <select
+                className="field-select"
+                value={turnaroundScale}
+                onChange={(e) => setTurnaroundScale(Number(e.target.value))}
+              >
+                <option value={1}>1× (Nativo)</option>
+                <option value={2}>2× (Nearest)</option>
+                <option value={3}>3× (Nearest)</option>
+                <option value={4}>4× (Nearest)</option>
+              </select>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleExportTurnaroundSheet}
+              disabled={voxelModel.voxels.length === 0}
+            >
+              <Download size={14} /> Hoja Turnaround 4 Vistas (PNG)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleExportTurnaroundSeparate}
+              disabled={voxelModel.voxels.length === 0}
+            >
+              <Download size={14} /> 4 Vistas Separadas (PNG)
+            </button>
+          </div>
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
           <h3 className="panel-title">Exportar Modelo 3D</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <button

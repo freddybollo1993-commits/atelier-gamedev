@@ -17,7 +17,8 @@ export type HarmonyMode =
   | 'split-complementary'
   | 'tetradic'
   | 'monochromatic'
-  | 'hue-shift-ramp';
+  | 'hue-shift-ramp'
+  | 'hibit-material-ramp';
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -143,27 +144,80 @@ export function relativeLuminance(hex: string): number {
 }
 
 /**
+ * Shortest-arc circular hue shift toward a target hue (0..360).
+ * Ensures cool shadows shift toward indigo (~250°) and warm highlights toward gold (~50°).
+ */
+export function shiftHueToward(currentHue: number, targetHue: number, factor: number): number {
+  const delta = ((targetHue - currentHue + 540) % 360) - 180;
+  return (currentHue + delta * clamp(factor, 0, 1) + 360) % 360;
+}
+
+/**
+ * Shifts a hex color into a Hi-Bit cool shadow or warm highlight step.
+ */
+export function shiftColorHiBit(
+  hex: string,
+  direction: 'shadow' | 'highlight',
+  strength = 0.28
+): string {
+  const hsl = hexToHsl(hex);
+  const scale = strength / 0.28;
+  if (direction === 'shadow') {
+    const h = shiftHueToward(hsl.h, 250, strength);
+    const l = clamp(hsl.l - 12 * scale, 6, 94);
+    const s = clamp(hsl.s + (hsl.l > 30 ? 8 * scale : -4 * scale), 10, 96);
+    return hslToHex({ h, s, l });
+  }
+  const h = shiftHueToward(hsl.h, 50, strength);
+  const l = clamp(hsl.l + 12 * scale, 8, 96);
+  const s = clamp(hsl.s - (hsl.l > 75 ? 6 * scale : 0), 8, 96);
+  return hslToHex({ h, s, l });
+}
+
+/**
+ * Linearly blends two hex colors (used for manual pixel-art anti-aliasing).
+ */
+export function blendHexColors(hexA: string, hexB: string, t = 0.5): string {
+  const a = hexToRgb(hexA);
+  const b = hexToRgb(hexB);
+  const k = clamp(t, 0, 1);
+  return rgbToHex({
+    r: Math.round(a.r + (b.r - a.r) * k),
+    g: Math.round(a.g + (b.g - a.g) * k),
+    b: Math.round(a.b + (b.b - a.b) * k),
+  });
+}
+
+/**
  * Generates an artistic color palette tailored for game development.
- * Includes classic harmonies plus pixel-art hue-shifting ramps (cooler shadows, warmer highlights).
+ * Includes classic harmonies plus temperature-aware Hi-Bit hue-shifting ramps (cool shadows, warm highlights).
  */
 export function generateHarmony(baseHex: string, mode: HarmonyMode, count = 8): string[] {
   const base = hexToHsl(baseHex);
   const colors: string[] = [];
 
-  if (mode === 'hue-shift-ramp') {
-    for (let i = 0; i < count; i++) {
-      const t = count === 1 ? 0.5 : i / (count - 1); // 0 = darkest shadow, 1 = brightest highlight
+  if (mode === 'hue-shift-ramp' || mode === 'hibit-material-ramp') {
+    const steps = mode === 'hibit-material-ramp' ? clamp(Math.round(count), 4, 6) : count;
+    const isMaterial = mode === 'hibit-material-ramp';
+    for (let i = 0; i < steps; i++) {
+      const t = steps === 1 ? 0.5 : i / (steps - 1); // 0 = shadow, 1 = highlight
       const centered = (t - 0.5) * 2; // -1 .. +1
-      // Shadows shift towards violet/indigo (~250deg), highlights towards warm yellow (~50deg)
-      const hueShift = centered * 28;
-      const lightness = clamp(12 + t * 78, 8, 94);
-      const saturation = clamp(base.s + (1 - Math.abs(centered)) * 12 - Math.abs(centered) * 14, 14, 96);
-      colors.push(hslToHex({ h: base.h + hueShift, s: saturation, l: lightness }));
+      const h =
+        centered < 0
+          ? shiftHueToward(base.h, 250, Math.abs(centered) * (isMaterial ? 0.48 : 0.42))
+          : shiftHueToward(base.h, 50, centered * (isMaterial ? 0.46 : 0.42));
+      const lightness = isMaterial
+        ? clamp(10 + t * 82, 8, 95)
+        : clamp(12 + t * 78, 8, 94);
+      const saturation = isMaterial
+        ? clamp(base.s + (1 - Math.abs(centered)) * 16 - (centered > 0.5 ? 16 : 6), 14, 96)
+        : clamp(base.s + (1 - Math.abs(centered)) * 12 - Math.abs(centered) * 14, 14, 96);
+      colors.push(hslToHex({ h, s: saturation, l: lightness }));
     }
     return colors;
   }
 
-  const offsetsByMode: Record<Exclude<HarmonyMode, 'hue-shift-ramp'>, number[]> = {
+  const offsetsByMode: Record<Exclude<HarmonyMode, 'hue-shift-ramp' | 'hibit-material-ramp'>, number[]> = {
     analogous: [-35, -18, 0, 18, 35],
     complementary: [0, 180],
     triadic: [0, 120, 240],

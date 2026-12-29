@@ -32,7 +32,8 @@ interface SwatchItem {
 }
 
 const HARMONY_LABELS: Record<HarmonyMode, string> = {
-  'hue-shift-ramp': 'Rampa Hue-Shift (Pixel Art)',
+  'hue-shift-ramp': 'Rampa Hue-Shift (Frío → Cálido)',
+  'hibit-material-ramp': 'Rampa Material Hi-Bit (4–6 tonos)',
   analogous: 'Análoga (Atmósfera)',
   complementary: 'Complementaria (Contraste)',
   triadic: 'Tríada (Estilizada)',
@@ -160,7 +161,10 @@ export function PaletteForgeTool({
               onChange={(e) => {
                 const nextMode = e.target.value as HarmonyMode;
                 setMode(nextMode);
-                regenerate(baseColor, nextMode, count);
+                const nextCount =
+                  nextMode === 'hibit-material-ramp' ? Math.max(4, Math.min(6, count)) : count;
+                if (nextCount !== count) setCount(nextCount);
+                regenerate(baseColor, nextMode, nextCount);
               }}
             >
               {(Object.keys(HARMONY_LABELS) as HarmonyMode[]).map((k) => (

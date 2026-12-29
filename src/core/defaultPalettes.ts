@@ -2,6 +2,22 @@ import type { PalettePreset } from './types';
 
 export const DEFAULT_PALETTES: PalettePreset[] = [
   {
+    id: 'hi-bit-32',
+    name: 'Hi-Bit 32-Bit (Rampas)',
+    colors: [
+      // Acero / Sombra fría
+      '#131024', '#2b2847', '#5a5f82', '#9fb1c9',
+      // Piel (sombra violeta -> luz cálida)
+      '#4f2836', '#9e534f', '#d98f71', '#f7d2ab',
+      // Agua / Cian Hi-Bit
+      '#12244a', '#1d5b8a', '#35a9c9', '#9ef0e6',
+      // Bosque / Musgo
+      '#15292c', '#265c4b', '#52a357', '#b7db79',
+      // Fuego / Oro
+      '#421524', '#9e2b35', '#e67835', '#ffe17d',
+    ],
+  },
+  {
     id: 'atelier-fantasy',
     name: 'Fantasía Indie',
     colors: [
