@@ -7,12 +7,14 @@ import {
   Download,
   Grid3x3,
   ImagePlus,
+  Pipette,
   RotateCcw,
   RotateCw,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type { StudioContextProps } from '../../core/types';
+import { rgbToHex, type RGB } from '../../core/color';
 import { downloadCanvasPng } from '../../core/export';
 import {
   buildVoxelGeometry,
@@ -28,17 +30,21 @@ import {
 } from '../../core/voxelizer';
 
 const MODE_LABELS: Record<VoxelMode, { title: string; hint: string }> = {
+  volumetric: {
+    title: 'Volumen 3D Real (Personaje / Objeto)',
+    hint: 'Esculpe secciones redondas por cada parte (cabeza, torso, brazos, piernas) con profundidad real y espalda limpia.',
+  },
   inflate: {
-    title: 'Volumen Orgánico (Inflado)',
-    hint: 'Redondea el interior según la silueta para personajes, criaturas e ítems.',
+    title: 'Inflado por Silueta (Cojín)',
+    hint: 'Redondea el volumen según la distancia al borde con grosor máximo manual.',
   },
   extrude: {
-    title: 'Extrusión Plana (Bloque 3D)',
+    title: 'Extrusión Plana (Ítems / Armas)',
     hint: 'Grosor uniforme estilo espada, escudo, moneda o ícono retro 3D.',
   },
   relief: {
     title: 'Relieve por Luminancia',
-    hint: 'Usa las luces y sombras de la referencia para esculpir profundidad.',
+    hint: 'Usa luces y sombras de la referencia para esculpir relieve.',
   },
   lathe: {
     title: 'Revolución 360° (Cilíndrico)',
@@ -46,7 +52,7 @@ const MODE_LABELS: Record<VoxelMode, { title: string; hint: string }> = {
   },
   'dual-view': {
     title: 'Frente + Perfil (2 Vistas)',
-    hint: 'Combina una imagen frontal y otra lateral para esculpir el volumen real.',
+    hint: 'Cruza una imagen frontal y otra lateral para tallar el volumen real exacto.',
   },
 };
 
@@ -71,17 +77,21 @@ function drawSampledPreview(canvas: HTMLCanvasElement, sampled: SampledImage): v
 
 export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [frontSource, setFrontSource] = useState<HTMLImageElement | HTMLCanvasElement>(() =>
-    createDemoReferenceCanvas('potion')
+    createDemoReferenceCanvas('hero')
   );
-  const [frontLabel, setFrontLabel] = useState<string>('Preset: Poción Mágica');
+  const [frontLabel, setFrontLabel] = useState<string>('Preset: Personaje');
   const [sideSource, setSideSource] = useState<HTMLImageElement | HTMLCanvasElement | null>(null);
   const [sideLabel, setSideLabel] = useState<string>('');
 
-  const [mode, setMode] = useState<VoxelMode>('inflate');
-  const [resolution, setResolution] = useState<number>(20);
-  const [depth, setDepth] = useState<number>(8);
+  const [mode, setMode] = useState<VoxelMode>('volumetric');
+  const [resolution, setResolution] = useState<number>(28);
+  const [volumeFactor, setVolumeFactor] = useState<number>(0.85);
+  const [depth, setDepth] = useState<number>(10);
   const [removeBackground, setRemoveBackground] = useState<boolean>(true);
-  const [bgTolerance, setBgTolerance] = useState<number>(36);
+  const [bgTolerance, setBgTolerance] = useState<number>(42);
+  const [customBgColor, setCustomBgColor] = useState<RGB | null>(null);
+  const [globalChromaKey, setGlobalChromaKey] = useState<boolean>(false);
+  const [cleanBack, setCleanBack] = useState<boolean>(true);
   const [useStudioPalette, setUseStudioPalette] = useState<boolean>(false);
   const [mirrorBack, setMirrorBack] = useState<boolean>(true);
   const [sideShade, setSideShade] = useState<number>(0.12);
@@ -92,6 +102,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const [showFloorGrid, setShowFloorGrid] = useState<boolean>(true);
   const [wireframe, setWireframe] = useState<boolean>(false);
   const [isDraggingFront, setIsDraggingFront] = useState<boolean>(false);
+  const [frameTrigger, setFrameTrigger] = useState<number>(0);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const frontPreviewRef = useRef<HTMLCanvasElement | null>(null);
@@ -99,7 +110,6 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const frontInputRef = useRef<HTMLInputElement | null>(null);
   const sideInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Three.js persistent refs
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -107,11 +117,12 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
   const meshRef = useRef<THREE.Mesh | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
 
-  // Sample images & build voxel model
   const { sampledFront, sampledSide, voxelModel } = useMemo(() => {
     const sFront = sampleImageToPixelMatrix(frontSource, resolution, {
       removeBackground,
       bgTolerance,
+      customBgColor,
+      globalChromaKey,
       useStudioPalette,
       studioPalette: activePalette,
     });
@@ -119,6 +130,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
       ? sampleImageToPixelMatrix(sideSource, resolution, {
           removeBackground,
           bgTolerance,
+          customBgColor,
+          globalChromaKey,
           useStudioPalette,
           studioPalette: activePalette,
         })
@@ -127,11 +140,15 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     const model = buildVoxelsFromReference(sFront, sSide, {
       resolution,
       depth,
+      volumeFactor,
       mode,
       removeBackground,
       bgTolerance,
+      customBgColor,
+      globalChromaKey,
       useStudioPalette,
       studioPalette: activePalette,
+      cleanBack,
       mirrorBack,
       sideShade,
     });
@@ -142,11 +159,15 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     sideSource,
     resolution,
     depth,
+    volumeFactor,
     mode,
     removeBackground,
     bgTolerance,
+    customBgColor,
+    globalChromaKey,
     useStudioPalette,
     activePalette,
+    cleanBack,
     mirrorBack,
     sideShade,
   ]);
@@ -156,14 +177,12 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     [voxelModel, voxelScale]
   );
 
-  // Dispose old geometry when replaced
   useEffect(() => {
     return () => {
       geometry.dispose();
     };
   }, [geometry]);
 
-  // Draw 2D sampled reference previews
   useEffect(() => {
     if (frontPreviewRef.current) {
       drawSampledPreview(frontPreviewRef.current, sampledFront);
@@ -185,10 +204,10 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     sceneRef.current = scene;
 
     const width = container.clientWidth || 640;
-    const height = container.clientHeight || 480;
+    const height = container.clientHeight || 420;
 
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 400);
-    camera.position.set(22, 18, 28);
+    const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 600);
+    camera.position.set(28, 22, 34);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({
@@ -210,22 +229,21 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     controls.dampingFactor = 0.08;
     controls.autoRotate = true;
     controls.autoRotateSpeed = 1.8;
-    controls.target.set(0, 8, 0);
+    controls.target.set(0, 10, 0);
     controlsRef.current = controls;
 
-    // Studio 3-point lighting
     const hemi = new THREE.HemisphereLight(0xf1f5ff, 0x26293d, 1.15);
     scene.add(hemi);
 
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.6);
-    keyLight.position.set(24, 34, 26);
+    keyLight.position.set(24, 38, 28);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0xa5b4fc, 0.85);
-    rimLight.position.set(-24, 18, -22);
+    const rimLight = new THREE.DirectionalLight(0xa5b4fc, 0.9);
+    rimLight.position.set(-28, 20, -24);
     scene.add(rimLight);
 
-    const floorGrid = new THREE.GridHelper(48, 24, 0x525d82, 0x262d42);
+    const floorGrid = new THREE.GridHelper(64, 32, 0x525d82, 0x262d42);
     floorGrid.position.y = -0.01;
     scene.add(floorGrid);
     gridRef.current = floorGrid;
@@ -279,18 +297,32 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     };
   }, []);
 
-  // Sync generated geometry with Three.js mesh & frame camera target
+  const fitCameraToModel = useCallback(() => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+    const maxDim = Math.max(voxelModel.sizeX, voxelModel.sizeY, voxelModel.sizeZ, 12);
+    const fovRad = (camera.fov * Math.PI) / 180;
+    const dist = (maxDim / (2 * Math.tan(fovRad / 2))) * 1.55;
+    const cy = voxelModel.sizeY * 0.48;
+    // Flattering 3/4 hero angle so 3D depth is immediately obvious
+    camera.position.set(dist * 0.62, cy + dist * 0.32, dist * 0.78);
+    controls.target.set(0, cy, 0);
+    controls.update();
+  }, [voxelModel.sizeX, voxelModel.sizeY, voxelModel.sizeZ]);
+
+  // Sync geometry with Three.js mesh
   useEffect(() => {
     const mesh = meshRef.current;
-    const controls = controlsRef.current;
     if (!mesh) return;
     mesh.geometry = geometry;
-    if (controls && voxelModel.sizeY > 0) {
-      controls.target.set(0, voxelModel.sizeY * 0.5, 0);
-    }
-  }, [geometry, voxelModel.sizeY]);
+  }, [geometry]);
 
-  // Sync viewer flags
+  // Auto-frame camera whenever source image or resolution changes
+  useEffect(() => {
+    fitCameraToModel();
+  }, [fitCameraToModel, frameTrigger, resolution]);
+
   useEffect(() => {
     if (controlsRef.current) {
       controlsRef.current.autoRotate = autoRotate;
@@ -312,16 +344,6 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     }
   }, [roughness, wireframe]);
 
-  const resetCamera = useCallback(() => {
-    const camera = cameraRef.current;
-    const controls = controlsRef.current;
-    if (!camera || !controls) return;
-    const radius = Math.max(voxelModel.sizeX, voxelModel.sizeY, voxelModel.sizeZ, 14);
-    camera.position.set(radius * 1.15, radius * 0.9, radius * 1.45);
-    controls.target.set(0, voxelModel.sizeY * 0.5, 0);
-    controls.update();
-  }, [voxelModel.sizeX, voxelModel.sizeY, voxelModel.sizeZ]);
-
   const loadImageFile = useCallback(
     (file: File, target: 'front' | 'side') => {
       if (!file.type.startsWith('image/')) {
@@ -333,13 +355,16 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         const img = new Image();
         img.onload = () => {
           if (target === 'front') {
+            setCustomBgColor(null);
             setFrontSource(img);
             setFrontLabel(file.name);
-            notify(`Referencia frontal cargada: ${file.name}`);
+            setFrameTrigger((t) => t + 1);
+            notify(`Referencia cargada: ${file.name}`);
           } else {
             setSideSource(img);
             setSideLabel(file.name);
             setMode('dual-view');
+            setFrameTrigger((t) => t + 1);
             notify(`Referencia lateral cargada: ${file.name}`);
           }
         };
@@ -350,13 +375,28 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     [notify]
   );
 
-  const selectPreset = (preset: DemoPresetId, label: string, recommendedMode: VoxelMode) => {
+  const handlePickBgFromPreview = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.floor(((e.clientX - rect.left) / rect.width) * sampledFront.width);
+    const y = Math.floor(((e.clientY - rect.top) / rect.height) * sampledFront.height);
+    const picked = sampledFront.pixels[y * sampledFront.width + x];
+    if (picked) {
+      setCustomBgColor({ r: picked.r, g: picked.g, b: picked.b });
+      setRemoveBackground(true);
+      notify(`Fondo seleccionado: ${rgbToHex(picked)}`);
+    }
+  };
+
+  const selectPreset = (preset: DemoPresetId, label: string, recommendedMode: VoxelMode, res = 20) => {
+    setCustomBgColor(null);
     setFrontSource(createDemoReferenceCanvas(preset));
     setFrontLabel(`Preset: ${label}`);
     setSideSource(null);
     setSideLabel('');
-    setResolution(16);
+    setResolution(res);
     setMode(recommendedMode);
+    setFrameTrigger((t) => t + 1);
   };
 
   const handleExportGlb = async () => {
@@ -394,6 +434,8 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
     notify('Render 3D PNG transparente guardado');
   };
 
+  const activeBgHex = sampledFront.detectedBg ? rgbToHex(sampledFront.detectedBg) : null;
+
   return (
     <div className="tool-workspace-grid">
       {/* Left column: Reference image & Sculpting settings */}
@@ -417,10 +459,18 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         >
           <canvas
             ref={frontPreviewRef}
-            width={84}
-            height={84}
+            width={88}
+            height={88}
             className="checkerboard"
-            style={{ borderRadius: 6, imageRendering: 'pixelated', border: '1px solid var(--border-subtle)' }}
+            title="Haz clic en un píxel de fondo para eliminarlo"
+            onClick={handlePickBgFromPreview}
+            style={{
+              borderRadius: 6,
+              imageRendering: 'pixelated',
+              border: '1px solid var(--border-subtle)',
+              cursor: 'crosshair',
+              flexShrink: 0,
+            }}
           />
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -439,7 +489,9 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             >
               {frontLabel}
             </div>
-            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>PNG, JPG o WebP</div>
+            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 3 }}>
+              <Pipette size={10} style={{ verticalAlign: 'middle' }} /> Toca el preview para marcar color de fondo
+            </div>
           </div>
           <input
             ref={frontInputRef}
@@ -454,28 +506,36 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
           />
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 4px', fontSize: 11 }}
-            onClick={() => selectPreset('potion', 'Poción Mágica', 'lathe')}
+            style={{ padding: '6px 3px', fontSize: 11 }}
+            onClick={() => selectPreset('hero', 'Personaje', 'volumetric', 16)}
+          >
+            Héroe
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: '6px 3px', fontSize: 11 }}
+            onClick={() => selectPreset('potion', 'Poción', 'lathe', 16)}
           >
             Poción
           </button>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 4px', fontSize: 11 }}
-            onClick={() => selectPreset('sword', 'Espada Pixel', 'extrude')}
+            style={{ padding: '6px 3px', fontSize: 11 }}
+            onClick={() => selectPreset('sword', 'Espada', 'extrude', 16)}
           >
             Espada
           </button>
           <button
             type="button"
             className="btn"
-            style={{ padding: '6px 4px', fontSize: 11 }}
-            onClick={() => selectPreset('slime', 'Slime', 'inflate')}
+            style={{ padding: '6px 3px', fontSize: 11 }}
+            onClick={() => selectPreset('slime', 'Slime', 'volumetric', 16)}
           >
             Slime
           </button>
@@ -566,7 +626,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             <input
               type="range"
               className="field-range"
-              min={10}
+              min={12}
               max={48}
               step={2}
               value={resolution}
@@ -574,7 +634,36 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             />
           </div>
 
-          {mode !== 'lathe' && mode !== 'dual-view' && (
+          {mode === 'volumetric' && (
+            <>
+              <div className="field-group">
+                <label className="field-label">
+                  <span>Volumen / Redondez 3D</span>
+                  <span className="mono">{Math.round(volumeFactor * 100)}%</span>
+                </label>
+                <input
+                  type="range"
+                  className="field-range"
+                  min={0.35}
+                  max={1.35}
+                  step={0.05}
+                  value={volumeFactor}
+                  onChange={(e) => setVolumeFactor(Number(e.target.value))}
+                />
+              </div>
+
+              <label className="checkbox-row" style={{ marginBottom: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={cleanBack}
+                  onChange={(e) => setCleanBack(e.target.checked)}
+                />
+                <span>Espalda limpia (envuelve cabello/ropa atrás)</span>
+              </label>
+            </>
+          )}
+
+          {(mode === 'inflate' || mode === 'extrude' || mode === 'relief') && (
             <div className="field-group">
               <label className="field-label">
                 <span>Profundidad / Grosor</span>
@@ -584,58 +673,113 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
                 type="range"
                 className="field-range"
                 min={1}
-                max={20}
+                max={24}
                 value={depth}
                 onChange={(e) => setDepth(Number(e.target.value))}
               />
             </div>
           )}
 
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={removeBackground}
-              onChange={(e) => setRemoveBackground(e.target.checked)}
-            />
-            <span>Quitar fondo sólido automáticamente</span>
-          </label>
-
-          {removeBackground && (
-            <div className="field-group" style={{ marginTop: 6 }}>
-              <label className="field-label">
-                <span>Tolerancia de fondo</span>
-                <span className="mono">{bgTolerance}</span>
-              </label>
-              <input
-                type="range"
-                className="field-range"
-                min={5}
-                max={95}
-                value={bgTolerance}
-                onChange={(e) => setBgTolerance(Number(e.target.value))}
-              />
-            </div>
-          )}
-
-          <label className="checkbox-row" style={{ marginTop: 6 }}>
-            <input
-              type="checkbox"
-              checked={useStudioPalette}
-              onChange={(e) => setUseStudioPalette(e.target.checked)}
-            />
-            <span>Adaptar a la paleta del Estudio</span>
-          </label>
-
-          {mode === 'relief' && (
-            <label className="checkbox-row" style={{ marginTop: 6 }}>
+          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10, marginTop: 4 }}>
+            <label className="checkbox-row">
               <input
                 type="checkbox"
-                checked={mirrorBack}
-                onChange={(e) => setMirrorBack(e.target.checked)}
+                checked={removeBackground}
+                onChange={(e) => setRemoveBackground(e.target.checked)}
               />
-              <span>Relieve simétrico (doble cara)</span>
+              <span>Quitar fondo automáticamente</span>
             </label>
-          )}
+
+            {removeBackground && (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8, fontSize: 11, color: 'var(--text-secondary)' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    Fondo detectado:
+                    {activeBgHex ? (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          padding: '1px 6px',
+                          borderRadius: 4,
+                          background: 'var(--bg-canvas)',
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: 2,
+                            background: activeBgHex,
+                            display: 'inline-block',
+                          }}
+                        />
+                        <span className="mono">{activeBgHex}</span>
+                      </span>
+                    ) : (
+                      <span style={{ color: 'var(--text-muted)' }}>Transparente</span>
+                    )}
+                  </span>
+                  {customBgColor && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '2px 6px', fontSize: 10 }}
+                      onClick={() => setCustomBgColor(null)}
+                    >
+                      Auto
+                    </button>
+                  )}
+                </div>
+
+                <div className="field-group" style={{ marginTop: 8 }}>
+                  <label className="field-label">
+                    <span>Tolerancia de fondo</span>
+                    <span className="mono">{bgTolerance}</span>
+                  </label>
+                  <input
+                    type="range"
+                    className="field-range"
+                    min={8}
+                    max={110}
+                    value={bgTolerance}
+                    onChange={(e) => setBgTolerance(Number(e.target.value))}
+                  />
+                </div>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={globalChromaKey}
+                    onChange={(e) => setGlobalChromaKey(e.target.checked)}
+                  />
+                  <span>Recortar huecos internos (chroma key)</span>
+                </label>
+              </>
+            )}
+
+            <label className="checkbox-row" style={{ marginTop: 8 }}>
+              <input
+                type="checkbox"
+                checked={useStudioPalette}
+                onChange={(e) => setUseStudioPalette(e.target.checked)}
+              />
+              <span>Adaptar a la paleta del Estudio</span>
+            </label>
+
+            {mode === 'relief' && (
+              <label className="checkbox-row" style={{ marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={mirrorBack}
+                  onChange={(e) => setMirrorBack(e.target.checked)}
+                />
+                <span>Relieve simétrico (doble cara)</span>
+              </label>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -645,7 +789,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
           <span className="panel-title" style={{ margin: 0 }}>
             <Box size={14} /> Visor Voxel 3D Interactivo
           </span>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
               type="button"
               className={`btn ${autoRotate ? 'btn-active' : ''}`}
@@ -662,7 +806,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             >
               <Grid3x3 size={13} /> Suelo
             </button>
-            <button type="button" className="btn" onClick={resetCamera} title="Centrar cámara">
+            <button type="button" className="btn" onClick={fitCameraToModel} title="Centrar cámara">
               <RotateCcw size={13} /> Centrar
             </button>
           </div>
@@ -687,7 +831,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
         </div>
 
         <div style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'center' }}>
-          Arrastra para orbitar · Rueda para zoom · Clic derecho para desplazar · Malla optimizada sin caras ocultas
+          Arrastra para orbitar · Pellizca / rueda para zoom · Malla optimizada sin caras ocultas
         </div>
       </section>
 
@@ -791,7 +935,7 @@ export function VoxelForgeTool({ activePalette, notify }: StudioContextProps) {
             </button>
           </div>
           <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 10, marginBottom: 0, lineHeight: 1.45 }}>
-            Consejo: para mallas ultraligeras en tu juego, mantén la separación en <strong>Sólido</strong> (activa la eliminación de caras ocultas).
+            Consejo: si tu personaje tiene huecos cerrados entre brazos y cuerpo con el color de fondo, activa <strong>Recortar huecos internos</strong>.
           </p>
         </div>
       </aside>

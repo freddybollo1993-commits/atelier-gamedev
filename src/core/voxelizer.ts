@@ -3,7 +3,7 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { clamp, hexToRgb, type RGB } from './color';
 import { downloadBlob, downloadTextFile } from './export';
 
-export type VoxelMode = 'inflate' | 'extrude' | 'relief' | 'lathe' | 'dual-view';
+export type VoxelMode = 'volumetric' | 'inflate' | 'extrude' | 'relief' | 'lathe' | 'dual-view';
 
 export interface PixelCell {
   r: number;
@@ -16,6 +16,7 @@ export interface SampledImage {
   width: number;
   height: number;
   pixels: (PixelCell | null)[];
+  detectedBg: RGB | null;
 }
 
 export interface Voxel {
@@ -40,13 +41,17 @@ export interface VoxelModel {
 export interface VoxelBuildOptions {
   resolution: number;
   depth: number;
+  volumeFactor: number; // 0.3..1.4 proportional 3D roundness for volumetric mode
   mode: VoxelMode;
   removeBackground: boolean;
   bgTolerance: number;
+  customBgColor: RGB | null;
+  globalChromaKey: boolean; // remove matching bg color even inside enclosed gaps (e.g. between arm & torso)
   useStudioPalette: boolean;
   studioPalette: string[];
+  cleanBack: boolean; // infer hair/clothing on back instead of mirroring eyes/face
   mirrorBack: boolean;
-  sideShade: number; // 0..0.35 subtle depth shading
+  sideShade: number;
 }
 
 function findNearestPaletteColor(r: number, g: number, b: number, paletteRgb: RGB[]): RGB {
@@ -57,7 +62,6 @@ function findNearestPaletteColor(r: number, g: number, b: number, paletteRgb: RG
     const dr = r - p.r;
     const dg = g - p.g;
     const db = b - p.b;
-    // Perceptual weighting
     const dist = dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114;
     if (dist < bestDist) {
       bestDist = dist;
@@ -67,9 +71,77 @@ function findNearestPaletteColor(r: number, g: number, b: number, paletteRgb: RG
   return best;
 }
 
+function colorDistSq(a: RGB, b: RGB): number {
+  const dr = a.r - b.r;
+  const dg = a.g - b.g;
+  const db = a.b - b.b;
+  return dr * dr + dg * dg + db * db;
+}
+
+/**
+ * Finds the dominant opaque color along the border of the drawn image rectangle.
+ * This works reliably even when the image has non-square aspect ratio (padded with transparent margins).
+ */
+function detectBorderBackgroundColor(
+  raw: (PixelCell | null)[],
+  res: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): RGB | null {
+  const samples: PixelCell[] = [];
+  for (let x = x0; x <= x1; x++) {
+    const top = raw[y0 * res + x];
+    const bot = raw[y1 * res + x];
+    if (top) samples.push(top);
+    if (bot) samples.push(bot);
+  }
+  for (let y = y0 + 1; y < y1; y++) {
+    const left = raw[y * res + x0];
+    const right = raw[y * res + x1];
+    if (left) samples.push(left);
+    if (right) samples.push(right);
+  }
+
+  // If most border pixels are already transparent, the image has a real alpha cutout!
+  const perimeterCount = Math.max(1, (x1 - x0 + 1) * 2 + Math.max(0, y1 - y0 - 1) * 2);
+  if (samples.length < perimeterCount * 0.35) {
+    return null;
+  }
+
+  // Quantize to 16-level buckets to find the dominant (mode) background color
+  const buckets = new Map<string, { count: number; r: number; g: number; b: number }>();
+  for (const s of samples) {
+    const key = `${s.r >> 4},${s.g >> 4},${s.b >> 4}`;
+    const entry = buckets.get(key);
+    if (entry) {
+      entry.count++;
+      entry.r += s.r;
+      entry.g += s.g;
+      entry.b += s.b;
+    } else {
+      buckets.set(key, { count: 1, r: s.r, g: s.g, b: s.b });
+    }
+  }
+
+  let best: { count: number; r: number; g: number; b: number } | null = null;
+  for (const entry of buckets.values()) {
+    if (!best || entry.count > best.count) best = entry;
+  }
+
+  if (!best || best.count < samples.length * 0.25) return null;
+  return {
+    r: Math.round(best.r / best.count),
+    g: Math.round(best.g / best.count),
+    b: Math.round(best.b / best.count),
+  };
+}
+
 /**
  * Samples an image or canvas onto a crisp pixel matrix, preserving aspect ratio,
- * optionally removing solid background via edge flood-fill and quantizing to a palette.
+ * accurately removing solid backgrounds starting from the ACTUAL image bounds,
+ * and optionally quantizing to the studio palette.
  */
 export function sampleImageToPixelMatrix(
   source: HTMLImageElement | HTMLCanvasElement,
@@ -77,6 +149,8 @@ export function sampleImageToPixelMatrix(
   options: {
     removeBackground: boolean;
     bgTolerance: number;
+    customBgColor: RGB | null;
+    globalChromaKey: boolean;
     useStudioPalette: boolean;
     studioPalette: string[];
   }
@@ -87,7 +161,7 @@ export function sampleImageToPixelMatrix(
   canvas.height = res;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    return { width: res, height: res, pixels: new Array(res * res).fill(null) };
+    return { width: res, height: res, pixels: new Array(res * res).fill(null), detectedBg: null };
   }
 
   const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
@@ -98,7 +172,7 @@ export function sampleImageToPixelMatrix(
   const offsetX = Math.floor((res - drawW) / 2);
   const offsetY = Math.floor((res - drawH) / 2);
 
-  // Use smoothing when downscaling high-res photos, crisp when scaling pixel art
+  // Smooth downscale for photos/illustrations, crisp for low-res pixel sprites
   ctx.imageSmoothingEnabled = srcW > res * 2 || srcH > res * 2;
   ctx.clearRect(0, 0, res, res);
   ctx.drawImage(source, offsetX, offsetY, drawW, drawH);
@@ -120,33 +194,34 @@ export function sampleImageToPixelMatrix(
     }
   }
 
-  // Edge flood-fill background removal (safe for white eyes/highlights inside the subject!)
-  if (options.removeBackground) {
-    const corners = [
-      raw[0],
-      raw[res - 1],
-      raw[(res - 1) * res],
-      raw[res * res - 1],
-    ].filter((c): c is PixelCell => c !== null);
+  const x0 = offsetX;
+  const y0 = offsetY;
+  const x1 = Math.min(res - 1, offsetX + drawW - 1);
+  const y1 = Math.min(res - 1, offsetY + drawH - 1);
 
-    if (corners.length >= 2) {
-      const bgR = Math.round(corners.reduce((acc, c) => acc + c.r, 0) / corners.length);
-      const bgG = Math.round(corners.reduce((acc, c) => acc + c.g, 0) / corners.length);
-      const bgB = Math.round(corners.reduce((acc, c) => acc + c.b, 0) / corners.length);
-      const tolSq = options.bgTolerance * options.bgTolerance * 3;
+  const detectedBg = options.customBgColor ?? detectBorderBackgroundColor(raw, res, x0, y0, x1, y1);
 
-      const matchesBg = (cell: PixelCell | null): boolean => {
-        if (!cell) return false;
-        const dr = cell.r - bgR;
-        const dg = cell.g - bgG;
-        const db = cell.b - bgB;
-        return dr * dr + dg * dg + db * db <= tolSq;
-      };
+  if (options.removeBackground && detectedBg) {
+    const tolSq = options.bgTolerance * options.bgTolerance * 3;
+    const matchesBg = (cell: PixelCell | null): boolean => {
+      if (!cell) return false;
+      return colorDistSq(cell, detectedBg) <= tolSq;
+    };
 
+    if (options.globalChromaKey) {
+      // Removes background color everywhere including holes (between arms/legs)
+      for (let i = 0; i < raw.length; i++) {
+        if (matchesBg(raw[i])) {
+          raw[i] = null;
+        }
+      }
+    } else {
+      // Flood-fill from the ACTUAL drawn image edges (fixes non-square portrait/landscape images!)
       const visited = new Uint8Array(res * res);
       const queue: number[] = [];
 
       const enqueue = (x: number, y: number) => {
+        if (x < x0 || x > x1 || y < y0 || y > y1) return;
         const idx = y * res + x;
         if (!visited[idx] && matchesBg(raw[idx])) {
           visited[idx] = 1;
@@ -154,13 +229,13 @@ export function sampleImageToPixelMatrix(
         }
       };
 
-      for (let x = 0; x < res; x++) {
-        enqueue(x, 0);
-        enqueue(x, res - 1);
+      for (let x = x0; x <= x1; x++) {
+        enqueue(x, y0);
+        enqueue(x, y1);
       }
-      for (let y = 0; y < res; y++) {
-        enqueue(0, y);
-        enqueue(res - 1, y);
+      for (let y = y0; y <= y1; y++) {
+        enqueue(x0, y);
+        enqueue(x1, y);
       }
 
       while (queue.length > 0) {
@@ -168,11 +243,33 @@ export function sampleImageToPixelMatrix(
         raw[idx] = null;
         const x = idx % res;
         const y = Math.floor(idx / res);
-        if (x > 0) enqueue(x - 1, y);
-        if (x < res - 1) enqueue(x + 1, y);
-        if (y > 0) enqueue(x, y - 1);
-        if (y < res - 1) enqueue(x, y + 1);
+        enqueue(x - 1, y);
+        enqueue(x + 1, y);
+        enqueue(x, y - 1);
+        enqueue(x, y + 1);
       }
+    }
+
+    // Remove 1px color-fringe halo artifacts adjacent to removed background (common in JPGs)
+    const fringeTolSq = (options.bgTolerance + 22) * (options.bgTolerance + 22) * 3;
+    const toStrip: number[] = [];
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = y * res + x;
+        const c = raw[idx];
+        if (!c) continue;
+        const touchesEmpty =
+          (x > 0 && raw[idx - 1] === null) ||
+          (x < res - 1 && raw[idx + 1] === null) ||
+          (y > 0 && raw[idx - res] === null) ||
+          (y < res - 1 && raw[idx + res] === null);
+        if (touchesEmpty && colorDistSq(c, detectedBg) <= fringeTolSq) {
+          toStrip.push(idx);
+        }
+      }
+    }
+    for (const idx of toStrip) {
+      raw[idx] = null;
     }
   }
 
@@ -188,12 +285,11 @@ export function sampleImageToPixelMatrix(
     }
   }
 
-  return { width: res, height: res, pixels: raw };
+  return { width: res, height: res, pixels: raw, detectedBg };
 }
 
 /**
  * Computes distance (in pixels) from each solid pixel to the nearest silhouette boundary.
- * Used for smooth organic 3D inflation of 2D reference silhouettes.
  */
 function computeInnerDistanceMap(img: SampledImage): Float32Array {
   const { width, height, pixels } = img;
@@ -213,7 +309,6 @@ function computeInnerDistanceMap(img: SampledImage): Float32Array {
     }
   }
 
-  // Forward pass (Chamfer 2D distance)
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const idx = y * width + x;
@@ -227,7 +322,6 @@ function computeInnerDistanceMap(img: SampledImage): Float32Array {
     }
   }
 
-  // Backward pass
   for (let y = height - 1; y >= 0; y--) {
     for (let x = width - 1; x >= 0; x--) {
       const idx = y * width + x;
@@ -244,12 +338,57 @@ function computeInnerDistanceMap(img: SampledImage): Float32Array {
   return dist;
 }
 
-function shadeColor(cell: PixelCell, factor: number): RGB {
+function shadeColor(cell: RGB, factor: number): RGB {
   return {
     r: clamp(Math.round(cell.r * factor), 0, 255),
     g: clamp(Math.round(cell.g * factor), 0, 255),
     b: clamp(Math.round(cell.b * factor), 0, 255),
   };
+}
+
+/**
+ * Estimates a clean back-side color for a horizontal body segment (e.g. hair on the head,
+ * jacket/shirt on the torso, pants on legs) by sampling the outer-edge / dominant tone of that slice.
+ * Prevents eyes, mouth, and front logos from showing up on the back of a 3D character!
+ */
+function inferSegmentBackColor(
+  pixels: (PixelCell | null)[],
+  width: number,
+  y: number,
+  xStart: number,
+  xEnd: number
+): RGB {
+  const segLen = xEnd - xStart + 1;
+  // Prefer outer edge pixels (where hair/clothing wrap around) over inner center pixels (eyes/mouth)
+  const edgeSpan = Math.max(1, Math.min(3, Math.floor(segLen * 0.28)));
+  const candidates: PixelCell[] = [];
+
+  for (let i = 0; i < edgeSpan; i++) {
+    const left = pixels[y * width + (xStart + i)];
+    const right = pixels[y * width + (xEnd - i)];
+    if (left) candidates.push(left);
+    if (right) candidates.push(right);
+  }
+
+  if (candidates.length === 0) {
+    const mid = pixels[y * width + Math.floor((xStart + xEnd) / 2)];
+    return mid ?? { r: 120, g: 120, b: 120 };
+  }
+
+  // Pick the most representative (medoid) edge color so we don't muddy colors into gray
+  let best = candidates[0];
+  let bestScore = Infinity;
+  for (let i = 0; i < candidates.length; i++) {
+    let score = 0;
+    for (let j = 0; j < candidates.length; j++) {
+      score += colorDistSq(candidates[i], candidates[j]);
+    }
+    if (score < bestScore) {
+      bestScore = score;
+      best = candidates[i];
+    }
+  }
+  return best;
 }
 
 /**
@@ -271,9 +410,88 @@ export function buildVoxelsFromReference(
     }
   };
 
-  const effectiveMode: VoxelMode = options.mode === 'dual-view' && !side ? 'inflate' : options.mode;
+  const effectiveMode: VoxelMode = options.mode === 'dual-view' && !side ? 'volumetric' : options.mode;
 
-  if (effectiveMode === 'dual-view' && side) {
+  if (effectiveMode === 'volumetric') {
+    /**
+     * TRUE VOLUMETRIC 3D SCULPTING (Per-limb cylindrical/ellipsoidal cross-sections + vertical caps):
+     * Each connected horizontal segment [xStart..xEnd] on row y gets a proportional 3D rounded depth
+     * based on its own width (so head, torso, arms, legs each get genuine round 3D volume!).
+     */
+    const distMap = computeInnerDistanceMap(front);
+    const vFactor = clamp(options.volumeFactor, 0.25, 1.5);
+
+    // Pre-compute raw radius per pixel, then apply light vertical smoothing so necks/shoulders flow cleanly
+    const rawHalfZ = new Float32Array(width * height);
+    const backColorGrid: (RGB | null)[] = new Array(width * height).fill(null);
+
+    for (let y = 0; y < height; y++) {
+      let x = 0;
+      while (x < width) {
+        if (!pixels[y * width + x]) {
+          x++;
+          continue;
+        }
+        const xStart = x;
+        while (x < width && pixels[y * width + x]) x++;
+        const xEnd = x - 1;
+
+        const segWidth = xEnd - xStart + 1;
+        const centerX = (xStart + xEnd) / 2;
+        const radiusX = Math.max(0.75, segWidth / 2);
+        const backRgb = inferSegmentBackColor(pixels, width, y, xStart, xEnd);
+
+        for (let sx = xStart; sx <= xEnd; sx++) {
+          const idx = y * width + sx;
+          // Ellipsoidal horizontal cross-section: sqrt(1 - ((x - cx)/rx)^2)
+          const normX = clamp((sx - centerX) / (radiusX + 0.35), -0.98, 0.98);
+          const horizCircle = Math.sqrt(Math.max(0.05, 1 - normX * normX)) * radiusX;
+
+          // Smooth cap at top/bottom silhouette boundaries using inner distance map
+          const dEdge = distMap[idx];
+          const verticalCap = Math.sqrt(Math.max(0.5, dEdge * 2.4)) * 1.45;
+
+          // Real 3D half-depth combines horizontal circularity and vertical dome tapering
+          const halfZ = Math.min(horizCircle, verticalCap) * vFactor;
+          rawHalfZ[idx] = Math.max(0.5, halfZ);
+          backColorGrid[idx] = backRgb;
+        }
+      }
+    }
+
+    // 1-pass vertical smoothing on rawHalfZ to eliminate jagged step transitions between rows
+    const smoothHalfZ = new Float32Array(rawHalfZ);
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (!pixels[idx]) continue;
+        const up = pixels[(y - 1) * width + x] ? rawHalfZ[(y - 1) * width + x] : 0;
+        const dn = pixels[(y + 1) * width + x] ? rawHalfZ[(y + 1) * width + x] : 0;
+        smoothHalfZ[idx] = rawHalfZ[idx] * 0.55 + (up + dn) * 0.225;
+      }
+    }
+
+    for (let y = 0; y < height; y++) {
+      const vy = height - 1 - y;
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        const frontCell = pixels[idx];
+        if (!frontCell) continue;
+
+        const hz = Math.max(1, Math.round(smoothHalfZ[idx]));
+        const backCell = backColorGrid[idx] ?? frontCell;
+
+        for (let z = -hz; z <= hz; z++) {
+          // Front hemisphere shows the reference details; rear hemisphere uses clean back color if enabled
+          const isRear = options.cleanBack && z < -Math.max(0, Math.floor(hz * 0.25));
+          const baseRgb = isRear ? backCell : frontCell;
+          const depthRatio = hz > 0 ? Math.abs(z) / hz : 1;
+          const shade = 1 - (1 - depthRatio) * options.sideShade * 0.7;
+          put(x, vy, z, shadeColor(baseRgb, shade));
+        }
+      }
+    }
+  } else if (effectiveMode === 'dual-view' && side) {
     // Visual Hull intersection: solid wherever front[x, y] AND side[z, y] are solid
     for (let y = 0; y < height; y++) {
       const vy = height - 1 - y;
@@ -283,7 +501,6 @@ export function buildVoxelsFromReference(
         for (let z = 0; z < side.width; z++) {
           const sCell = side.pixels[y * side.width + z];
           if (!sCell) continue;
-          // Blend front/side color slightly based on proximity to center vs edges
           const distFront = Math.abs(z - side.width / 2) / Math.max(1, side.width / 2);
           const distSide = Math.abs(x - width / 2) / Math.max(1, width / 2);
           const col = distFront >= distSide ? fCell : sCell;
@@ -292,7 +509,6 @@ export function buildVoxelsFromReference(
       }
     }
   } else if (effectiveMode === 'lathe') {
-    // 360° rotational voxel sculpting around the silhouette's vertical center axis
     let minSolidX = width;
     let maxSolidX = -1;
     for (let y = 0; y < height; y++) {
@@ -315,7 +531,6 @@ export function buildVoxelsFromReference(
         if (!cell) continue;
         const r = Math.round(Math.abs(x - centerX));
         if (r > maxRadius) maxRadius = r;
-        // Prefer right-side or outermost pixel color for that radial ring
         if (x >= centerX || !radiusColor.has(r)) {
           radiusColor.set(r, cell);
         }
@@ -331,7 +546,6 @@ export function buildVoxelsFromReference(
             const sampleR = Math.min(rLimit, Math.round(dist));
             let cell = radiusColor.get(sampleR);
             if (!cell) {
-              // Fallback to nearest defined ring color
               for (let step = 1; step <= rLimit && !cell; step++) {
                 cell = radiusColor.get(sampleR - step) ?? radiusColor.get(sampleR + step);
               }
@@ -360,7 +574,6 @@ export function buildVoxelsFromReference(
         if (!cell) continue;
 
         const norm = clamp(distMap[idx] / maxDist, 0, 1);
-        // Spherical/ellipsoidal profile: sqrt(1 - (1 - norm)^2) gives plump, smooth 3D volume
         const profile = Math.sqrt(Math.max(0.02, 1 - (1 - norm) * (1 - norm)));
         const localHalf = Math.max(0, Math.round(profile * halfMax));
 
@@ -459,7 +672,6 @@ interface FaceDef {
 }
 
 const VOXEL_FACES: FaceDef[] = [
-  // +X (right)
   {
     dir: [1, 0, 0],
     corners: [
@@ -469,7 +681,6 @@ const VOXEL_FACES: FaceDef[] = [
       [1, 1, 1],
     ],
   },
-  // -X (left)
   {
     dir: [-1, 0, 0],
     corners: [
@@ -479,7 +690,6 @@ const VOXEL_FACES: FaceDef[] = [
       [0, 1, 0],
     ],
   },
-  // +Y (top)
   {
     dir: [0, 1, 0],
     corners: [
@@ -489,7 +699,6 @@ const VOXEL_FACES: FaceDef[] = [
       [0, 1, 0],
     ],
   },
-  // -Y (bottom)
   {
     dir: [0, -1, 0],
     corners: [
@@ -499,7 +708,6 @@ const VOXEL_FACES: FaceDef[] = [
       [0, 0, 1],
     ],
   },
-  // +Z (front)
   {
     dir: [0, 0, 1],
     corners: [
@@ -509,7 +717,6 @@ const VOXEL_FACES: FaceDef[] = [
       [0, 1, 1],
     ],
   },
-  // -Z (back)
   {
     dir: [0, 0, -1],
     corners: [
@@ -589,9 +796,6 @@ export function buildVoxelGeometry(
   return { geometry, triangleCount: indices.length / 3 };
 }
 
-/**
- * Exports the 3D voxel mesh as a binary glTF 2.0 (.glb) file ready for Godot, Unity, Blender, Unreal.
- */
 export async function exportVoxelGlb(mesh: THREE.Mesh, filename: string): Promise<void> {
   const exporter = new GLTFExporter();
   const glbBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
@@ -608,9 +812,6 @@ export async function exportVoxelGlb(mesh: THREE.Mesh, filename: string): Promis
   downloadBlob(new Blob([glbBuffer], { type: 'model/gltf-binary' }), filename);
 }
 
-/**
- * Exports the voxel geometry as Wavefront .OBJ with per-vertex sRGB colors (v x y z r g b).
- */
 export function exportVoxelObj(geometry: THREE.BufferGeometry, filename: string): void {
   const pos = geometry.getAttribute('position');
   const norm = geometry.getAttribute('normal');
@@ -644,10 +845,6 @@ export function exportVoxelObj(geometry: THREE.BufferGeometry, filename: string)
   downloadTextFile(lines.join('\n') + '\n', filename, 'text/plain;charset=utf-8');
 }
 
-/**
- * Exports a genuine MagicaVoxel .vox (v150) binary file.
- * MagicaVoxel uses Z-up coordinate space: (voxX = x, voxY = z, voxZ = y).
- */
 export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void {
   if (model.voxels.length === 0) return;
 
@@ -668,10 +865,9 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
   }
 
   const sizeX = Math.min(256, maxX - minX + 1);
-  const sizeY = Math.min(256, maxZ - minZ + 1); // MagicaVoxel Y = depth
-  const sizeZ = Math.min(256, maxY - minY + 1); // MagicaVoxel Z = height
+  const sizeY = Math.min(256, maxZ - minZ + 1);
+  const sizeZ = Math.min(256, maxY - minY + 1);
 
-  // Build up-to-255 color palette (1-indexed in .vox)
   const palette: RGB[] = [];
   const colorToIndex = new Map<string, number>();
 
@@ -681,11 +877,10 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
     if (existing !== undefined) return existing;
     if (palette.length < 255) {
       palette.push({ r, g, b });
-      const idx = palette.length; // 1..255
+      const idx = palette.length;
       colorToIndex.set(key, idx);
       return idx;
     }
-    // Nearest existing palette color if >255 unique colors
     let bestIdx = 1;
     let bestDist = Infinity;
     for (let i = 0; i < palette.length; i++) {
@@ -703,12 +898,12 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
     (v) => v.x - minX < 256 && v.z - minZ < 256 && v.y - minY < 256
   );
 
-  const sizeChunkBytes = 12 + 12; // header + 3 uint32
+  const sizeChunkBytes = 12 + 12;
   const xyziContentBytes = 4 + validVoxels.length * 4;
   const xyziChunkBytes = 12 + xyziContentBytes;
   const rgbaChunkBytes = 12 + 256 * 4;
   const childrenBytes = sizeChunkBytes + xyziChunkBytes + rgbaChunkBytes;
-  const totalBytes = 8 + 12 + childrenBytes; // "VOX " + version + MAIN header + children
+  const totalBytes = 8 + 12 + childrenBytes;
 
   const buffer = new ArrayBuffer(totalBytes);
   const view = new DataView(buffer);
@@ -724,16 +919,13 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
     offset += 4;
   };
 
-  // Header
   writeStr('VOX ');
   writeU32(150);
 
-  // MAIN chunk
   writeStr('MAIN');
   writeU32(0);
   writeU32(childrenBytes);
 
-  // SIZE chunk
   writeStr('SIZE');
   writeU32(12);
   writeU32(0);
@@ -741,7 +933,6 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
   writeU32(sizeY);
   writeU32(sizeZ);
 
-  // XYZI chunk
   writeStr('XYZI');
   writeU32(xyziContentBytes);
   writeU32(0);
@@ -753,7 +944,6 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
     view.setUint8(offset++, getColorIdx(v.r, v.g, v.b));
   }
 
-  // RGBA chunk (256 entries)
   writeStr('RGBA');
   writeU32(1024);
   writeU32(0);
@@ -768,11 +958,8 @@ export function exportVoxelMagicaVox(model: VoxelModel, filename: string): void 
   downloadBlob(new Blob([buffer], { type: 'application/octet-stream' }), filename);
 }
 
-export type DemoPresetId = 'potion' | 'sword' | 'slime';
+export type DemoPresetId = 'hero' | 'potion' | 'sword' | 'slime';
 
-/**
- * Generates built-in crisp reference canvases so users can experiment with 3D sculpting right away.
- */
 export function createDemoReferenceCanvas(preset: DemoPresetId): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = 16;
@@ -781,6 +968,35 @@ export function createDemoReferenceCanvas(preset: DemoPresetId): HTMLCanvasEleme
   if (!ctx) return canvas;
 
   const maps: Record<DemoPresetId, { grid: string[]; legend: Record<string, string> }> = {
+    hero: {
+      grid: [
+        '.....HHHHHH.....',
+        '....HHHHHHHH....',
+        '....HHSSSSHH....',
+        '....HSESSEHS....',
+        '....HSSSSSSH....',
+        '.....SSSSSS.....',
+        '....CCCCCCCC....',
+        '...CCRRRRRRCC...',
+        '...CSRRRRRRSC...',
+        '...SSRRRRRRSS...',
+        '.....RRRRRR.....',
+        '.....BBBBBB.....',
+        '.....BB..BB.....',
+        '.....BB..BB.....',
+        '....DDD..DDD....',
+        '................',
+      ],
+      legend: {
+        H: '#3b2417',
+        S: '#f4c29f',
+        E: '#111827',
+        C: '#991b1b',
+        R: '#dc2626',
+        B: '#1e3a8a',
+        D: '#1f2937',
+      },
+    },
     potion: {
       grid: [
         '......CCCC......',

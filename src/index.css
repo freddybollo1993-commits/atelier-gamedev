@@ -562,9 +562,32 @@ button {
   .studio-layout {
     grid-template-columns: 1fr;
     height: auto;
+    overflow: visible;
   }
   .studio-sidebar {
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
+    overflow: visible;
+  }
+  .studio-main {
+    height: auto;
+    overflow: visible;
+  }
+  .studio-topbar {
+    height: auto;
+    min-height: 52px;
+    padding: 10px 14px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .topbar-subtitle {
+    display: none;
+  }
+  .studio-content {
+    overflow: visible;
+    padding: 12px;
+  }
+  .voxel-viewport-shell {
+    height: 380px;
   }
 }
