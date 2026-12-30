@@ -184,7 +184,7 @@ export function PaletteForgeTool({
               type="range"
               className="field-range"
               min={4}
-              max={16}
+              max={mode === 'hibit-material-ramp' ? 6 : 16}
               value={count}
               onChange={(e) => {
                 const nextCount = Number(e.target.value);

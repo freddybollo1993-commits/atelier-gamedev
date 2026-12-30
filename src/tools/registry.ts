@@ -20,7 +20,7 @@ export const ART_TOOLS: ArtToolDefinition[] = [
     shortName: 'Pixel Art',
     category: '2d',
     badge: '2D / Atlas',
-    description: 'Dibuja sprites con simetría, frames animados, piel de cebolla y exportación a Spritesheet + Atlas JSON.',
+    description: 'Editor Hi-Bit con capas, formas geométricas, lienzos ajustables (8×8 a 512×512 y 640×360), turnaround de 4 vistas y exportación entera Nearest Neighbor.',
     component: PixelEditorTool,
   },
   {
@@ -47,7 +47,7 @@ export const ART_TOOLS: ArtToolDefinition[] = [
     shortName: 'Texturas',
     category: 'procedural',
     badge: 'Procedural',
-    description: 'Genera materiales sin costuras (FBM, Voronoi, ladrillos) y Normal Maps listos para motores 2D y 3D.',
+    description: 'Genera materiales sin costuras (agua/espuma, escamas, FBM, Voronoi, ladrillos) con dithering Bayer, resoluciones Hi-Bit hasta 512×512 y exportación Nearest Neighbor.',
     component: TextureSynthTool,
   },
 ];
